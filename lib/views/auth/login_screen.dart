@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../../core/constants/app_colors.dart';
 import '../../controllers/auth_controller.dart';
+import '../../models/user_model.dart';
 import '../../repositories/auth_repository.dart';
 import '../widgets/common_widgets.dart';
 import '../widgets/custom_text_field.dart';
@@ -33,23 +34,26 @@ class _LoginScreenState extends State<LoginScreen> {
   Future<void> _handleLogin() async {
     FocusScope.of(context).unfocus();
     if (!(_formKey.currentState?.validate() ?? false)) return;
+    await _authenticate(() => _controller.login(email: _emailController.text, password: _passwordController.text));
+  }
+
+  Future<void> _authenticate(Future<UserModel?> Function() signIn) async {
+    if (_isLoading) return;
     setState(() => _isLoading = true);
     try {
-      final user = await _controller.login(email: _emailController.text, password: _passwordController.text);
-      if (!mounted) return;
+      final user = await signIn();
+      if (!mounted || user == null) return;
       Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => MainNavigationScreen(user: user)));
     } on AuthException catch (e) {
       if (mounted) showSnack(context, e.message, isError: true);
-    } catch (e) {
-      if (mounted) showSnack(context, 'Đã có lỗi xảy ra: $e', isError: true);
+    } catch (_) {
+      if (mounted) showSnack(context, 'Không thể đăng nhập lúc này. Vui lòng thử lại.', isError: true);
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
-  void _handleGoogleSignIn() {
-    showSnack(context, 'Đăng nhập Google cần cấu hình thêm (SHA-1 trong Firebase). Hiện hãy dùng email và mật khẩu.');
-  }
+  Future<void> _handleGoogleSignIn() => _authenticate(_controller.loginWithGoogle);
 
   @override
   Widget build(BuildContext context) {

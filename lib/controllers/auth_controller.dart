@@ -60,6 +60,8 @@ class AuthController {
     );
   }
 
+  Future<UserModel?> loginWithGoogle() => _repository.loginWithGoogle();
+
   /// Execute Register
   Future<UserModel> register({
     required String fullName,

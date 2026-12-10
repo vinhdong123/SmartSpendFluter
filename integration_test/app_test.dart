@@ -17,8 +17,10 @@ import 'package:smart_spend/controllers/settings_controller.dart';
 import 'package:smart_spend/controllers/transaction_controller.dart';
 import 'package:smart_spend/controllers/wallet_goal_controller.dart';
 import 'package:smart_spend/core/theme/app_theme.dart';
+import 'package:smart_spend/core/utils/app_settings.dart';
 import 'package:smart_spend/core/utils/formatters.dart';
 import 'package:smart_spend/models/user_model.dart';
+import 'package:smart_spend/repositories/auth_repository.dart';
 import 'package:smart_spend/services/extra_queries.dart';
 import 'package:smart_spend/services/firebase_auth_service.dart';
 import 'package:smart_spend/services/sqlite_database_service.dart';
@@ -30,6 +32,7 @@ import 'package:smart_spend/views/group_debt/pay_debt_screen.dart';
 import 'package:smart_spend/views/history/history_screen.dart';
 import 'package:smart_spend/views/main/main_navigation_screen.dart';
 import 'package:smart_spend/views/report/report_screen.dart';
+import 'package:smart_spend/views/settings/backup_sync_screen.dart';
 import 'package:smart_spend/views/settings/bill_reminders_screen.dart';
 import 'package:smart_spend/views/splash/splash_screen.dart';
 import 'package:smart_spend/views/transaction/add_transaction_screen.dart';
@@ -97,17 +100,31 @@ Future<void> enter(WidgetTester tester, int index, String value) async {
   await tester.pumpAndSettle();
 }
 
-Future<void> showScreen(WidgetTester tester, Widget screen) async {
+Future<void> showScreen(
+  WidgetTester tester,
+  Widget screen, {
+  List<NavigatorObserver> observers = const [],
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       key: UniqueKey(),
       theme: AppTheme.lightTheme,
       home: const Scaffold(),
       initialRoute: '/screen',
+      navigatorObservers: observers,
       routes: {'/screen': (_) => screen},
     ),
   );
   await tester.pumpAndSettle();
+}
+
+class LoginNavigationObserver extends NavigatorObserver {
+  int replacements = 0;
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    replacements++;
+  }
 }
 
 Future<void> confirm(WidgetTester tester, String label) => tap(
@@ -132,7 +149,13 @@ Future<void> addExpense(WidgetTester tester, int amount, {String? note}) async {
   await tap(tester, find.byType(FloatingActionButton));
   await enter(tester, 0, '$amount');
   if (note != null) await enter(tester, 1, note);
+  await selectCategory(tester, food);
   await press(tester, submitTransaction);
+}
+
+Future<void> selectCategory(WidgetTester tester, String category) async {
+  await press(tester, 'Chọn danh mục');
+  await press(tester, category);
 }
 
 Future<void> openHistory(WidgetTester tester) => tap(
@@ -660,6 +683,7 @@ void main() {
     );
     expect(find.text('Đã đính kèm ảnh hóa đơn'), findsOneWidget);
     await enter(tester, 0, '10');
+    await selectCategory(tester, food);
     await press(tester, submitTransaction);
     final transaction = (await transactions.fetchTransactions()).single;
     final copy = File((await transactions.receiptOf(transaction.id))!);
@@ -687,6 +711,7 @@ void main() {
       expect(await transactions.fetchTransactions(), isEmpty);
     }
     await enter(tester, 0, '1');
+    await selectCategory(tester, food);
     await press(tester, submitTransaction);
     expect(find.text('-1đ'), findsWidgets);
     expect((await transactions.fetchTransactions()).single.amount, 1);
@@ -702,5 +727,77 @@ void main() {
     expect(find.text('Ăn trưa'), findsOneWidget);
     expect(find.text('Bạn sẽ nhận lại 50đ'), findsOneWidget);
     expect((await groups.fetchGroup(id))!.totalExpense, 101);
+  });
+
+  testWidgets('TK-14 nhiều lần bấm đăng nhập chỉ tạo một lần điều hướng', (
+    tester,
+  ) async {
+    const email = 'login-twice@example.com';
+    final auth = AuthRepository.instance;
+    final account = await auth.register(
+      fullName: 'An',
+      email: email,
+      password: password,
+    );
+    await auth.logout();
+    final observer = LoginNavigationObserver();
+    await showScreen(tester, const LoginScreen(), observers: [observer]);
+    await enter(tester, 0, email);
+    await enter(tester, 1, password);
+    final login = find.text('Đăng nhập');
+    await tester.tap(login);
+    await tester.tap(login);
+    await tester.pumpAndSettle();
+    expect(observer.replacements, 1);
+    expect(find.byType(MainNavigationScreen), findsOneWidget);
+    expect((await auth.getSavedSession())?.uid, account.uid);
+  });
+
+  testWidgets('LS-02 LS-10 tìm ghi chú có dấu và kết hợp các bộ lọc', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    await seedTransaction('Bữa trưa thứ hai', 10, now);
+    await seedTransaction('Bữa tối', 20, now);
+    await seedTransaction('Bữa trưa ví khác', 15, now, wallet: 'Ngân hàng');
+    await seedTransaction(
+      'Bữa trưa ngoài kỳ',
+      20,
+      DateTime(now.year, now.month, 0),
+    );
+    await seedTransaction('Bữa trưa là thu', 30, now, expense: false);
+    await showScreen(tester, const HistoryScreen());
+    await tap(tester, find.byIcon(Icons.search_rounded));
+    await enter(tester, 0, 'Bữa trưa');
+    await press(tester, cash);
+    await press(tester, 'Hôm nay');
+    await press(tester, food);
+    await press(tester, 'Áp dụng bộ lọc');
+    await press(tester, 'Chi tiêu');
+    expect(find.text('Bữa trưa thứ hai'), findsOneWidget);
+    for (final other in [
+      'Bữa tối',
+      'Bữa trưa ví khác',
+      'Bữa trưa ngoài kỳ',
+      'Bữa trưa là thu',
+    ]) {
+      expect(find.text(other), findsNothing);
+    }
+  });
+
+  testWidgets('MTK-10 công tắc trong thẻ nhận chạm và vẽ được trên Material', (
+    tester,
+  ) async {
+    await AppSettings.load();
+    final initial = AppSettings.autoSync;
+    await showScreen(tester, const BackupSyncScreen());
+    final toggle = find.widgetWithText(SwitchListTile, 'Đồng bộ tự động');
+    expect(
+      find.ancestor(of: toggle, matching: find.byType(Material)),
+      findsWidgets,
+    );
+    await tap(tester, toggle);
+    expect(AppSettings.autoSync, !initial);
+    expect(tester.takeException(), isNull);
   });
 }

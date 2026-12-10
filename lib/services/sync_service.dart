@@ -137,11 +137,16 @@ class SyncService {
   /// Nút "Đồng bộ ngay". Trả về thông báo lỗi hoặc null nếu thành công.
   Future<String?> syncNow() async {
     if (!_active) return 'Cần đăng nhập bằng tài khoản Firebase để đồng bộ.';
+    final dirtyKey = 'sync_dirty_$_uid';
     try {
       await _push();
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool('sync_dirty_$_uid', false);
-    } catch (_) {}
+      await prefs.setBool(dirtyKey, false);
+    } catch (e) {
+      final error = 'Lỗi đồng bộ: ${_describe(e)}';
+      status.value = error;
+      return error;
+    }
     final changed = await _syncAll();
     if (changed) revision.value++;
     return status.value.startsWith('Lỗi') ? status.value : null;
@@ -238,7 +243,8 @@ class SyncService {
   Future<Map<String, Map<String, Map<String, dynamic>>>> _fetchRemote() async {
     final result = <String, Map<String, Map<String, dynamic>>>{};
     for (final t in _tables) {
-      final snap = await _fs.collection('users').doc(_uid).collection(t).get().timeout(_timeout);
+      final snap = await _fs.collection('users').doc(_uid).collection(t)
+          .get(const GetOptions(source: Source.server)).timeout(_timeout);
       result[t] = {for (final d in snap.docs) d.id: Map<String, dynamic>.from(d.data())};
     }
     return result;
@@ -277,22 +283,25 @@ class SyncService {
     };
   }
 
-  /// Đẩy các dòng thay đổi / đã xóa lên Firestore (không chờ xác nhận để chạy được cả khi offline).
+  /// Chỉ cập nhật mốc đồng bộ sau khi Firestore xác nhận các ghi thay đổi.
   Future<void> _push() async {
+    final uid = _uid;
     final db = await _sqlite.readyDatabase;
     final rows = await _localRows(db);
+    if (!_active || _uid != uid) throw const SyncException('Phiên đồng bộ đã thay đổi.');
     final next = <String, Map<String, String>>{};
 
     var batch = _fs.batch();
     var count = 0;
-    void flush() {
-      batch.commit().catchError(_onWriteError);
+    Future<void> flush() async {
+      await batch.commit().timeout(_timeout);
+      if (!_active || _uid != uid) throw const SyncException('Phiên đồng bộ đã thay đổi.');
       batch = _fs.batch();
       count = 0;
     }
 
     for (final t in _tables) {
-      final col = _fs.collection('users').doc(_uid).collection(t);
+      final col = _fs.collection('users').doc(uid).collection(t);
       final prev = _synced[t] ?? const <String, String>{};
       final cur = <String, String>{};
       for (final e in rows[t]!.entries) {
@@ -300,18 +309,18 @@ class SyncService {
         cur[e.key] = j;
         if (prev[e.key] != j) {
           batch.set(col.doc(e.key), e.value);
-          if (++count >= 400) flush();
+          if (++count >= 400) await flush();
         }
       }
       for (final id in prev.keys) {
         if (!cur.containsKey(id)) {
           batch.delete(col.doc(id));
-          if (++count >= 400) flush();
+          if (++count >= 400) await flush();
         }
       }
       next[t] = cur;
     }
-    if (count > 0) flush();
+    if (count > 0) await flush();
     _synced = next;
   }
 

@@ -52,14 +52,15 @@ class _SavingsGoalsScreenState extends State<SavingsGoalsScreen> {
     final ok = await confirmDialog(
       context,
       title: 'Xóa mục tiêu ${g.name}?',
-      message: 'Các lần nạp tiền đã ghi nhận vẫn được giữ trong lịch sử giao dịch.',
+      message: 'Chỉ có thể xóa mục tiêu khi số tiền còn lại bằng 0.',
       confirmLabel: 'Xóa',
       destructive: true,
     );
-    if (!ok) return;
-    await _controller.archive(g.id);
-    _changed = true;
-    _load();
+    if (!ok || !mounted) return;
+    if (await runGuarded(context, () => _controller.archive(g.id)) && mounted) {
+      _changed = true;
+      _load();
+    }
   }
 
   @override

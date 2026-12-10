@@ -9,6 +9,7 @@ import '../core/utils/formatters.dart';
 import '../models/bill_model.dart';
 import '../models/recurring_model.dart';
 import '../models/transaction_model.dart';
+import 'finance_queries.dart';
 import 'sqlite_database_service.dart';
 import 'sync_service.dart';
 
@@ -23,24 +24,22 @@ extension ExtraQueries on SQLiteDatabaseService {
     required String type,
     required int currentBalance,
   }) async {
+    final userId = uid;
     final db = await readyDatabase;
-    final rows = await db.rawQuery('''
-      SELECT w.initial_balance,
-        COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'income'), 0)
-        - COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'expense'), 0)
-        + COALESCE((SELECT SUM(amount) FROM transactions WHERE to_wallet_id = w.id AND type = 'transfer'), 0)
-        - COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'transfer'), 0)
-        AS movement
-      FROM wallets w WHERE w.id = ? AND w.user_id = ?
-    ''', [id, uid]);
-    if (rows.isEmpty) throw StateError('Không tìm thấy ví.');
-    final movement = (rows.first['movement'] as num).toInt();
-    await db.update(
-      'wallets',
-      {'name': name.trim(), 'type': type, 'initial_balance': currentBalance - movement},
-      where: 'id = ? AND user_id = ?',
-      whereArgs: [id, uid],
-    );
+    await db.transaction((txn) async {
+      final rows = await txn.rawQuery('''
+        SELECT ($walletMovementSql) AS movement
+        FROM wallets w WHERE w.id = ? AND w.user_id = ?
+      ''', [id, userId]);
+      if (rows.isEmpty) throw StateError('Không tìm thấy ví.');
+      final movement = rows.single['movement'] as int;
+      await txn.update(
+        'wallets',
+        {'name': name.trim(), 'type': type, 'initial_balance': currentBalance - movement},
+        where: 'id = ? AND user_id = ?',
+        whereArgs: [id, userId],
+      );
+    });
   }
 
   /// "Xóa" ví: ẩn khỏi danh sách và không còn tính vào số dư. Giao dịch cũ vẫn được giữ.

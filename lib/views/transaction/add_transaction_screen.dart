@@ -35,7 +35,8 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
   final _amountController = TextEditingController();
 
   bool _isExpense = true;
-  String _category = Categories.expense.first.label;
+  String? _category;
+  bool _categoryMissing = false;
   String _wallet = 'Tiền mặt';
   DateTime _date = DateTime.now();
   List<WalletModel> _wallets = [];
@@ -87,7 +88,8 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
     setState(() {
       _isExpense = expense;
       final list = expense ? Categories.expense : Categories.income;
-      if (!list.any((c) => c.label == _category)) _category = list.first.label;
+      if (!list.any((c) => c.label == _category)) _category = null;
+      _categoryMissing = false;
     });
   }
 
@@ -95,7 +97,12 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
     final label = await Navigator.of(context).push<String>(
       MaterialPageRoute(builder: (_) => CategoryPickerScreen(isIncome: !_isExpense, selected: _category)),
     );
-    if (label != null) setState(() => _category = label);
+    if (label != null && mounted) {
+      setState(() {
+        _category = label;
+        _categoryMissing = false;
+      });
+    }
   }
 
   Future<void> _pickWallet() async {
@@ -120,9 +127,15 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
   }
 
   Future<void> _save() async {
+    if (_saving) return;
     final amount = parseAmount(_amountController.text);
     if (amount <= 0) {
       setState(() => _amountError = 'Nhập số tiền lớn hơn 0');
+      return;
+    }
+    final category = _category;
+    if (category == null) {
+      setState(() => _categoryMissing = true);
       return;
     }
     if (_wallets.isEmpty) {
@@ -134,7 +147,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
       _saving = true;
     });
     final note = _noteController.text.trim();
-    final title = note.isEmpty ? _category : note.split('\n').first;
+    final title = note.isEmpty ? category : note.split('\n').first;
     try {
       if (_isEditing) {
         await _controller.updateTransaction(
@@ -142,7 +155,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
           title: title,
           amount: amount.toDouble(),
           isExpense: _isExpense,
-          category: _category,
+          category: category,
           wallet: _wallet,
           date: _date,
           note: note.isEmpty ? null : note,
@@ -154,7 +167,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
           title: title,
           amount: amount.toDouble(),
           isExpense: _isExpense,
-          category: _category,
+          category: category,
           wallet: _wallet,
           date: _date,
           note: note.isEmpty ? null : note,
@@ -162,7 +175,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
         );
       }
       String? warning;
-      if (_isExpense) warning = await _budgetController.alertAfterExpense(_category, _date);
+      if (_isExpense) warning = await _budgetController.alertAfterExpense(category, _date);
       if (!mounted) return;
       if (warning != null) showSnack(context, warning);
       Navigator.of(context).pop(true);
@@ -207,7 +220,10 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
   Widget build(BuildContext context) {
     final amountColor = _isExpense ? AppColors.expense : AppColors.income;
     final categoryList = _isExpense ? Categories.expense : Categories.income;
-    final catIcon = categoryList.any((c) => c.label == _category) ? Categories.iconOf(_category) : Icons.label_outline_rounded;
+    final category = _category;
+    final catIcon = category != null && categoryList.any((c) => c.label == category)
+        ? Categories.iconOf(category)
+        : Icons.label_outline_rounded;
 
     return SubPage(
       title: _isEditing ? 'Sửa giao dịch' : 'Thêm giao dịch',
@@ -250,7 +266,9 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
               errorText: _amountError,
             ),
           ),
-          LabeledSelect(label: 'Danh mục', icon: catIcon, value: _category, onTap: _pickCategory),
+          LabeledSelect(label: 'Danh mục', icon: catIcon, value: category ?? 'Chọn danh mục', onTap: _pickCategory),
+          if (_categoryMissing)
+            const Text('Vui lòng chọn danh mục', style: TextStyle(color: AppColors.expense)),
           LabeledSelect(
             label: 'Ví',
             icon: Icons.account_balance_wallet_outlined,

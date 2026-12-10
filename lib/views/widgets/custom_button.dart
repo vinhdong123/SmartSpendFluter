@@ -103,12 +103,17 @@ class GoogleSignInButton extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 12),
-            const Text(
-              'Đăng nhập với Google',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: AppColors.primaryTeal,
+            const Flexible(
+              child: Text(
+                'Đăng nhập với Google',
+                maxLines: 2,
+                textAlign: TextAlign.center,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.primaryTeal,
+                ),
               ),
             ),
           ],

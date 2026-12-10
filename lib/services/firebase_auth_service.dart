@@ -1,9 +1,12 @@
 import 'package:firebase_auth/firebase_auth.dart' as fb;
+import 'package:flutter/foundation.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import '../models/user_model.dart';
 
 class FirebaseAuthService {
   FirebaseAuthService._();
   static final FirebaseAuthService instance = FirebaseAuthService._();
+  Future<void>? _googleSetup;
 
   bool get isFirebaseAvailable {
     try {
@@ -64,6 +67,33 @@ class FirebaseAuthService {
     return null;
   }
 
+  Future<UserModel> signInWithGoogle() async {
+    if (!isFirebaseAvailable) {
+      throw fb.FirebaseAuthException(code: 'google-firebase-unavailable');
+    }
+    final auth = fb.FirebaseAuth.instance;
+    if (kIsWeb) {
+      await auth.signInWithPopup(fb.GoogleAuthProvider());
+    } else {
+      if (defaultTargetPlatform != TargetPlatform.android &&
+          defaultTargetPlatform != TargetPlatform.iOS &&
+          defaultTargetPlatform != TargetPlatform.macOS) {
+        throw fb.FirebaseAuthException(code: 'operation-not-supported-in-this-environment');
+      }
+      final google = GoogleSignIn.instance;
+      await (_googleSetup ??= google.initialize());
+      final account = await google.authenticate();
+      final idToken = account.authentication.idToken;
+      if (idToken == null) {
+        throw fb.FirebaseAuthException(code: 'google-missing-token');
+      }
+      await auth.signInWithCredential(fb.GoogleAuthProvider.credential(idToken: idToken));
+    }
+    final user = getCurrentUser();
+    if (user == null) throw fb.FirebaseAuthException(code: 'google-missing-user');
+    return user;
+  }
+
   /// Gửi email đặt lại mật khẩu. Trả về false nếu không có Firebase hoặc không có tài khoản.
   Future<bool> sendPasswordReset(String email) async {
     if (!isFirebaseAvailable) return false;
@@ -92,6 +122,15 @@ class FirebaseAuthService {
   Future<void> signOut() async {
     if (isFirebaseAvailable) {
       await fb.FirebaseAuth.instance.signOut();
+    }
+    final setup = _googleSetup;
+    if (setup != null) {
+      try {
+        await setup;
+        await GoogleSignIn.instance.signOut();
+      } on GoogleSignInException {
+        // Firebase đã kết thúc phiên dù plugin Google không xóa được lựa chọn tài khoản.
+      }
     }
   }
 

@@ -10,10 +10,15 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:smart_spend/controllers/budget_controller.dart';
 import 'package:smart_spend/controllers/group_debt_controller.dart';
+import 'package:smart_spend/controllers/notification_controller.dart';
 import 'package:smart_spend/controllers/report_controller.dart';
 import 'package:smart_spend/controllers/settings_controller.dart';
 import 'package:smart_spend/controllers/transaction_controller.dart';
 import 'package:smart_spend/controllers/wallet_goal_controller.dart';
+import 'package:smart_spend/core/constants/categories.dart';
+import 'package:smart_spend/core/theme/app_theme.dart';
+import 'package:smart_spend/core/utils/app_settings.dart';
+import 'package:smart_spend/core/utils/formatters.dart';
 import 'package:smart_spend/models/recurring_model.dart';
 import 'package:smart_spend/models/report_models.dart';
 import 'package:smart_spend/models/tx_filter.dart';
@@ -21,9 +26,16 @@ import 'package:smart_spend/models/user_model.dart';
 import 'package:smart_spend/repositories/auth_repository.dart';
 import 'package:smart_spend/services/export_service.dart';
 import 'package:smart_spend/services/extra_queries.dart';
+import 'package:smart_spend/services/social_queries.dart';
 import 'package:smart_spend/services/sqlite_database_service.dart';
+import 'package:smart_spend/views/auth/login_screen.dart';
 import 'package:smart_spend/views/group_debt/add_group_expense_screen.dart';
+import 'package:smart_spend/views/budget/budget_form_screen.dart';
+import 'package:smart_spend/views/goals/savings_goals_screen.dart';
+import 'package:smart_spend/views/settings/categories_screen.dart';
+import 'package:smart_spend/views/settings/preferences_screen.dart';
 import 'package:smart_spend/views/transaction/add_transaction_screen.dart';
+import 'package:smart_spend/views/wallet/wallets_screen.dart';
 
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
@@ -71,6 +83,8 @@ void main() {
       ),
     );
     await sqlite.readyDatabase;
+    await Categories.load(uid);
+    await AppSettings.load();
   });
 
   Future<int> cashBalance() async =>
@@ -92,6 +106,197 @@ void main() {
     note: note,
     receiptPath: receiptPath,
   );
+
+  test('QA-01 yêu cầu đặt lại mật khẩu cho địa chỉ chưa đăng ký', () async {
+    const email = 'missing-qa@example.com';
+    final auth = AuthRepository.instance;
+    await expectLater(
+      auth.requestPasswordReset(email),
+      throwsA(isA<AuthException>()),
+    );
+    expect(await auth.resetLinkRemaining(email), isNull);
+  });
+
+  test('QA-02 đường dẫn ảnh hóa đơn bị mất được xử lý an toàn', () async {
+    final source = await File('${temp.path}/qa_missing.png')
+        .writeAsBytes([1, 2, 3]);
+    final id = await addExpense(10, firstDay, receiptPath: source.path);
+    final saved = (await transactions.receiptOf(id))!;
+    await File(saved).delete();
+    expect(await transactions.receiptOf(id), isNull);
+    expect((await transactions.fetchTransactions()).single.id, id);
+    expect(await source.exists(), isTrue);
+  });
+
+  test('QA-03 thay ảnh hóa đơn và giữ liên kết mới', () async {
+    final first = await File('${temp.path}/qa_first.jpg').writeAsBytes([1, 2]);
+    final second = await File('${temp.path}/qa_second.png')
+        .writeAsBytes([3, 4]);
+    final id = await addExpense(10, firstDay, receiptPath: first.path);
+    final oldPath = await transactions.receiptOf(id);
+    await sqlite.setReceipt(id, second.path);
+    final newPath = (await transactions.receiptOf(id))!;
+    expect(newPath, isNot(oldPath));
+    expect(await File(newPath).readAsBytes(), [3, 4]);
+    final db = await sqlite.readyDatabase;
+    expect(
+      await db.query(
+        'attachments',
+        where: 'transaction_id = ?',
+        whereArgs: [id],
+      ),
+      hasLength(1),
+    );
+  });
+
+  test('QA-04 xuất kỳ trống vẫn tạo XLSX hợp lệ', () async {
+    final file = await ExportService.instance.build(
+      pdf: false,
+      periodLabel: 'Kỳ trống QA',
+      income: 0,
+      expense: 0,
+      categories: [],
+      transactions: [],
+      persist: false,
+    );
+    final book = Excel.decodeBytes(await file.readAsBytes());
+    expect(book['Tổng quan'].rows[2][1]?.value, IntCellValue(0));
+    expect(book['Tổng quan'].rows[3][1]?.value, IntCellValue(0));
+    expect(book['Giao dịch'].rows, hasLength(1));
+  });
+
+  test('QA-05 thời gian một ngày chỉ tính giao dịch trong ngày', () async {
+    await addExpense(100, firstDay, note: 'Trong ngày');
+    await addExpense(
+      200,
+      firstDay.add(const Duration(days: 1)),
+      note: 'Ngày sau',
+    );
+    final report = await ReportController().load(
+      ReportFilter(
+        range: ReportRange.custom,
+        customFrom: firstDay,
+        customTo: firstDay,
+      ),
+    );
+    expect(report.expense, 100);
+    expect(report.transactions.single.title, 'Trong ngày');
+  });
+
+  test('QA-06 đổi tên danh mục cập nhật giao dịch đã gắn', () async {
+    final categories = CategoryController();
+    await categories.add('Xe buýt cũ', false, 'car');
+    final original = Categories.expense.singleWhere(
+      (c) => c.label == 'Xe buýt cũ',
+    );
+    final id = await transactions.addTransaction(
+      title: 'Vé xe',
+      amount: 12000,
+      isExpense: true,
+      category: original.label,
+      wallet: cash,
+      date: firstDay,
+    );
+    await categories.update(original, 'Xe buýt mới', 'car');
+    final saved = (await transactions.fetchTransactions()).single;
+    expect(saved.id, id);
+    expect(saved.category, 'Xe buýt mới');
+    expect(saved.amount, 12000);
+  });
+
+  test('QA-07 chuyển khoản chi sang ví khác cập nhật cả hai số dư', () async {
+    await wallets.addWallet('Ví học', 'cash', 1000);
+    final id = await addExpense(100, firstDay);
+    await transactions.updateTransaction(
+      id: id,
+      title: 'Chi thử',
+      amount: 100,
+      isExpense: true,
+      category: food,
+      wallet: 'Ví học',
+      date: firstDay,
+    );
+    final balances = {
+      for (final w in await wallets.fetchWallets()) w.name: w.balance,
+    };
+    expect(balances[cash], 0);
+    expect(balances['Ví học'], 900);
+    expect((await transactions.fetchTransactions()).single.id, id);
+  });
+
+  test('QA-08 bỏ qua cảnh báo danh mục và mở lại danh sách', () async {
+    final budget = BudgetController();
+    await budget.saveCategoryLimit(food, 100, alertPct: 80);
+    await addExpense(80, DateTime.now());
+    final notifications = NotificationController();
+    final item = (await budget.fetchOverview(1)).items.single;
+    expect(
+      (await notifications.load()).any(
+        (n) => n.budget?.categoryCode == item.categoryCode,
+      ),
+      isTrue,
+    );
+    await notifications.dismissBudget(item);
+    expect(
+      (await NotificationController().load()).any(
+        (n) => n.budget?.categoryCode == item.categoryCode,
+      ),
+      isFalse,
+    );
+    expect((await budget.fetchOverview(1)).items.single.spent, 80);
+  });
+
+  test('QA-09 xóa nhắc hóa đơn chưa thanh toán giữ nguyên lịch sử', () async {
+    final bills = BillController();
+    await bills.save(
+      title: 'Internet QA',
+      amount: 150000,
+      dueOn: firstDay,
+      repeatMonthly: false,
+    );
+    await bills.delete((await bills.fetch()).single.id);
+    expect(await bills.fetch(), isEmpty);
+    expect(await transactions.fetchTransactions(), isEmpty);
+    expect(await cashBalance(), 0);
+  });
+
+  test('QA-10 lịch định kỳ tương lai chưa sinh giao dịch', () async {
+    final recurring = RecurringController();
+    final now = DateTime.now();
+    final future = DateTime(now.year, now.month, now.day + 2);
+    await recurring.save(
+      isExpense: true,
+      category: food,
+      wallet: cash,
+      amount: 30000,
+      frequency: 'daily',
+      startOn: future,
+    );
+    expect((await recurring.fetch()).single.nextOn, future);
+    expect(await sqlite.processRecurring(), 0);
+    expect(await transactions.fetchTransactions(), isEmpty);
+  });
+
+  test('QA-11 từ chối chia theo số tiền vượt tổng đúng 1 đồng', () async {
+    final groups = GroupDebtController();
+    final id = await groups.createGroup('Chia tiền QA', ['Bạn QA']);
+    final group = (await groups.fetchGroup(id))!;
+    final payee = group.members.singleWhere((m) => !m.isMe);
+    final payer = group.me!.id;
+    await expectLater(
+      groups.addGroupExpense(
+        groupId: id,
+        description: 'Thử chia dư',
+        amount: 100,
+        paidBy: payer,
+        participants: [payer, payee.id],
+        date: firstDay,
+        shares: {payer: 50, payee.id: 51},
+      ),
+      throwsArgumentError,
+    );
+    expect((await groups.fetchGroup(id))!.expenses, isEmpty);
+  });
 
   test('Đăng ký cục bộ, từ chối email trùng và đăng nhập lại', () async {
     final auth = AuthRepository.instance;
@@ -322,6 +527,10 @@ void main() {
       );
       final pdf = await (await export(pdf: true)).readAsBytes();
       expect(String.fromCharCodes(pdf.take(5)), '%PDF-');
+      const qaExport = String.fromEnvironment('SMARTSPEND_QA_REPORT_DIR');
+      if (qaExport.isNotEmpty) {
+        await File('$qaExport/smartspend_test_report.pdf').writeAsBytes(pdf);
+      }
     },
   );
 
@@ -336,6 +545,316 @@ void main() {
     final updated = (await goals.fetchGoals()).single;
     expect(updated.saved, 99);
     expect(updated.isDone, isFalse);
+  });
+
+  test('MT-08 nạp và rút cập nhật đúng hai ví, giữ nguyên báo cáo', () async {
+    final goals = GoalController();
+    final cashWallet = (await wallets.fetchWallets()).singleWhere(
+      (w) => w.name == cash,
+    );
+    await wallets.setInitialBalance(cashWallet.id, 6600000);
+    await goals.addGoal('Quỹ dự phòng', 1000000, null);
+    final goal = (await goals.fetchGoals()).single;
+    await goals.contribute(goal.id, cash, 200000, false);
+    expect(await cashBalance(), 6400000);
+    expect((await goals.fetchGoals()).single.saved, 200000);
+    await wallets.updateWallet(cashWallet.id, cash, cashWallet.type, 6400000);
+    expect(await cashBalance(), 6400000);
+    await goals.contribute(goal.id, 'Ngân hàng', 50000, true);
+    expect(
+      (await wallets.fetchWallets())
+          .singleWhere((w) => w.name == 'Ngân hàng')
+          .balance,
+      50000,
+    );
+    expect(await cashBalance(), 6400000);
+    expect((await goals.fetchGoals()).single.saved, 150000);
+    expect(await transactions.fetchTransactions(), isEmpty);
+    await expectLater(
+      goals.contribute(goal.id, cash, 150001, true),
+      throwsStateError,
+    );
+    expect((await goals.fetchGoals()).single.saved, 150000);
+    await expectLater(goals.archive(goal.id), throwsStateError);
+    await goals.contribute(goal.id, cash, 150000, true);
+    await goals.archive(goal.id);
+    expect(await goals.fetchGoals(), isEmpty);
+    expect(await cashBalance(), 6550000);
+    expect(
+      (await wallets.fetchWallets())
+          .singleWhere((w) => w.name == 'Ngân hàng')
+          .balance,
+      50000,
+    );
+  });
+
+  test('KĐ-05 hai tài khoản giữ lịch sử và ví độc lập', () async {
+    final auth = AuthRepository.instance;
+    final a = await auth.register(
+      fullName: 'An',
+      email: 'a@example.com',
+      password: password,
+    );
+    sqlite.setCurrentUser(a);
+    final id = await addExpense(50, firstDay);
+    await auth.logout();
+    final b = await auth.register(
+      fullName: 'Bình',
+      email: 'b@example.com',
+      password: password,
+    );
+    sqlite.setCurrentUser(b);
+    expect(await transactions.fetchTransactions(), isEmpty);
+    expect(await cashBalance(), 0);
+    await auth.logout();
+    sqlite.setCurrentUser(await auth.login(email: a.email, password: password));
+    expect((await transactions.fetchTransactions()).single.id, id);
+    expect(await cashBalance(), -50);
+  });
+
+  test(
+    'MK-05 MK-06 MK-09 mật khẩu cũ, đổi mật khẩu, yêu cầu hết hạn',
+    () async {
+      final auth = AuthRepository.instance;
+      const email = 'matkhau@example.com';
+      const newPassword = 'Smart111';
+      await auth.register(fullName: 'An', email: email, password: password);
+      await expectLater(
+        auth.changePassword(
+          email: email,
+          currentPassword: 'wrong123',
+          newPassword: newPassword,
+        ),
+        throwsA(
+          isA<AuthException>().having(
+            (e) => e.message,
+            'message',
+            contains('không đúng'),
+          ),
+        ),
+      );
+      expect(
+        await auth.login(email: email, password: password),
+        isA<UserModel>(),
+      );
+      await auth.changePassword(
+        email: email,
+        currentPassword: password,
+        newPassword: newPassword,
+      );
+      await auth.logout();
+      await expectLater(
+        auth.login(email: email, password: password),
+        throwsA(isA<AuthException>()),
+      );
+      expect(
+        await auth.login(email: email, password: newPassword),
+        isA<UserModel>(),
+      );
+      expect((await auth.requestPasswordReset(email)).canResetHere, isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(
+        'reset_expiry_$email',
+        DateTime(2000).millisecondsSinceEpoch,
+      );
+      await expectLater(
+        auth.resetPasswordLocal(email: email, newPassword: password),
+        throwsA(
+          isA<AuthException>().having(
+            (e) => e.message,
+            'message',
+            contains('hết hạn'),
+          ),
+        ),
+      );
+      expect(
+        await auth.login(email: email, password: newPassword),
+        isA<UserModel>(),
+      );
+    },
+  );
+
+  test('VI-06 VI-10 đổi tên rồi xóa ví, giữ giao dịch gốc', () async {
+    await wallets.addWallet('Ví chi riêng', 'cash', 2000000);
+    final txId = await addExpense(100, firstDay, wallet: 'Ví chi riêng');
+    final wallet = (await wallets.fetchWallets()).singleWhere(
+      (w) => w.name == 'Ví chi riêng',
+    );
+    await wallets.updateWallet(
+      wallet.id,
+      'Ví đi học',
+      wallet.type,
+      wallet.balance,
+    );
+    final renamed = (await transactions.fetchTransactions()).single;
+    expect(renamed.id, txId);
+    expect(renamed.wallet, 'Ví đi học');
+    await wallets.deleteWallet(wallet.id);
+    expect(
+      (await wallets.fetchWallets()).map((w) => w.id),
+      isNot(contains(wallet.id)),
+    );
+    expect((await transactions.fetchTransactions()).single.id, txId);
+    expect((await transactions.fetchTransactions()).single.wallet, 'Ví đi học');
+  });
+
+  test('DM-08 xóa danh mục đã dùng, đưa giao dịch về Khác', () async {
+    final categories = CategoryController();
+    await categories.add('Công cụ học tập', false, 'bag');
+    final category = Categories.expense.singleWhere(
+      (c) => c.label == 'Công cụ học tập',
+    );
+    final tx = await transactions.addTransaction(
+      title: 'Mua thước',
+      amount: 25000,
+      isExpense: true,
+      category: category.label,
+      wallet: cash,
+      date: firstDay,
+    );
+    await categories.delete(category);
+    expect(
+      Categories.expense.map((c) => c.code),
+      isNot(contains(category.code)),
+    );
+    final saved = (await transactions.fetchTransactions()).single;
+    expect(saved.id, tx);
+    expect(saved.category, 'Khác');
+    expect(saved.amount, 25000);
+  });
+
+  test(
+    'NS-10 TB-07 ngoài kỳ không tăng ngân sách, tải lại không lặp cảnh báo',
+    () async {
+      final now = DateTime.now();
+      final prior = DateTime(now.year, now.month, 0);
+      final budget = BudgetController();
+      await budget.saveCategoryLimit(food, 500000);
+      await addExpense(500000, prior);
+      expect((await budget.fetchOverview(1)).items.single.spent, 0);
+      await addExpense(400000, now);
+      final alerts = NotificationController();
+      for (var i = 0; i < 3; i++) {
+        expect(
+          (await alerts.load()).where((n) => n.title == 'Ăn uống đã dùng 80%'),
+          hasLength(1),
+        );
+      }
+      expect((await budget.fetchOverview(1)).items.single.spent, 400000);
+    },
+  );
+
+  test('CT-09 người trả là Bình được nhận đúng phần chi hộ', () async {
+    final groups = GroupDebtController();
+    final id = await groups.createGroup('Chuyến đi', ['Bình']);
+    final group = (await groups.fetchGroup(id))!;
+    final binh = group.members.singleWhere((member) => !member.isMe);
+    await groups.addGroupExpense(
+      groupId: id,
+      description: 'Chi phí đi lại',
+      amount: 300000,
+      paidBy: binh.id,
+      participants: group.members.map((m) => m.id).toList(),
+      date: firstDay,
+    );
+    final settled = (await groups.fetchGroup(id))!;
+    expect(settled.balances, {binh.id: 150000, group.me!.id: -150000});
+    expect(settled.suggestions.single.toId, binh.id);
+  });
+
+  test(
+    'CN-10 khoản nợ hôm qua quá hạn, hôm nay và ngày mai sắp đến hạn',
+    () async {
+      final now = DateTime.now();
+      final groups = GroupDebtController();
+      for (final (name, days) in [('An', -1), ('Bình', 0), ('Lan', 1)]) {
+        await sqlite.addDebt(
+          counterparty: name,
+          isBorrowed: true,
+          amount: 10,
+          openedOn: DateTime(now.year, now.month, now.day - 2),
+          dueOn: DateTime(now.year, now.month, now.day + days),
+        );
+      }
+      final debts = {
+        for (final d in await groups.fetchDebts()) d.counterparty: d,
+      };
+      expect(debts['An']!.isOverdue, isTrue);
+      for (final name in ['Bình', 'Lan']) {
+        expect(debts[name]!.isDueSoon, isTrue);
+        expect(debts[name]!.isOverdue, isFalse);
+      }
+      expect(
+        (await NotificationController().load()).map((n) => n.title),
+        containsAll([
+          'Khoản nợ An đã quá hạn',
+          'Sắp đến hạn trả Bình',
+          'Sắp đến hạn trả Lan',
+        ]),
+      );
+    },
+  );
+
+  test(
+    'HD-03 hóa đơn chưa có số tiền được đánh dấu đã trả, ví giữ nguyên',
+    () async {
+      final bills = BillController();
+      await bills.save(
+        title: 'Tiền mạng',
+        amount: 0,
+        dueOn: firstDay,
+        repeatMonthly: false,
+      );
+      final bill = (await bills.fetch()).single;
+      expect(bill.amount, 0);
+      await bills.pay(bill, cash);
+      expect(await bills.fetch(), isEmpty);
+      expect(await transactions.fetchTransactions(), isEmpty);
+      expect(await cashBalance(), 0);
+    },
+  );
+
+  test(
+    'DK-09 xóa lịch, giữ giao dịch đã sinh và ngừng giao dịch mới',
+    () async {
+      final recurring = RecurringController();
+      final now = DateTime.now();
+      await recurring.save(
+        isExpense: true,
+        category: food,
+        wallet: cash,
+        amount: 30000,
+        frequency: 'daily',
+        startOn: DateTime(now.year, now.month, now.day),
+      );
+      final rule = (await recurring.fetch()).single;
+      final tx = (await transactions.fetchTransactions()).single;
+      final db = await sqlite.readyDatabase;
+      await db.update(
+        'recurring_transactions',
+        {'next_on': dbDate(now)},
+        where: 'id = ?',
+        whereArgs: [rule.id],
+      );
+      await recurring.delete(rule.id);
+      expect(await recurring.fetch(), isEmpty);
+      expect(await sqlite.processRecurring(), 0);
+      expect((await transactions.fetchTransactions()).single.id, tx.id);
+    },
+  );
+
+  test('BC-02 BC-08 kỳ trống và so sánh khi kỳ trước bằng 0', () async {
+    final report = ReportController();
+    final empty = await report.load(const ReportFilter());
+    expect([empty.income, empty.expense], [0, 0]);
+    expect(empty.transactions, isEmpty);
+    expect(empty.categories, isEmpty);
+    await addExpense(150000, DateTime.now());
+    final comparison = await report.compare(0);
+    expect(comparison.previous, 0);
+    expect(comparison.difference, 150000);
+    expect(comparison.percent, isNull);
+    expect(comparison.deltas.single.percent, isNull);
   });
 
   test('Thanh toán hóa đơn một lần và dời lịch lặp qua cuối tháng', () async {
@@ -426,6 +945,8 @@ void main() {
     await tester.runAsync(() async {
       await tester.pumpWidget(
         MaterialApp(
+          key: UniqueKey(),
+          theme: AppTheme.lightTheme,
           home: const Scaffold(),
           initialRoute: '/form',
           routes: {'/form': (_) => form},
@@ -445,7 +966,127 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('Form giao dịch từ chối trống và 0, lưu khoản chi 1 đồng', (
+  Future<void> press(WidgetTester tester, String label) async {
+    final target = find.text(label);
+    await tester.ensureVisible(target);
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('VI-02 VI-03 tạo ví có số dư đầu, chặn tên trống', (
+    tester,
+  ) async {
+    await openForm(tester, const WalletFormScreen());
+    final original = (await tester.runAsync(wallets.fetchWallets))!.length;
+    await press(tester, 'Lưu ví');
+    expect(find.text('Nhập tên ví'), findsOneWidget);
+    expect((await tester.runAsync(wallets.fetchWallets))!.length, original);
+    await tester.enterText(find.byType(TextField).first, 'Đi học');
+    await tester.enterText(find.byType(TextField).last, '2000000');
+    await saveForm(tester, find.byType(WalletFormScreen), find.text('Lưu ví'));
+    final created = (await tester.runAsync(wallets.fetchWallets))!
+        .singleWhere((w) => w.name == 'Đi học');
+    expect(created.type, 'cash');
+    expect(created.balance, 2000000);
+  });
+
+  testWidgets('DM-04 bỏ trống tên thì không lưu danh mục', (tester) async {
+    final original = Categories.expense.length;
+    await openForm(tester, const CategoryFormScreen(isIncome: false));
+    await press(tester, 'Lưu danh mục');
+    expect(find.text('Nhập tên danh mục'), findsOneWidget);
+    expect(Categories.expense.length, original);
+  });
+
+  testWidgets('NS-05 hạn mức trống hoặc 0 bị từ chối', (tester) async {
+    await openForm(tester, const BudgetFormScreen());
+    await press(tester, 'Chọn danh mục');
+    await press(tester, food);
+    for (final amount in ['', '0']) {
+      await tester.enterText(find.byType(TextField).first, amount);
+      await press(tester, 'Lưu ngân sách');
+      expect(find.text('Nhập hạn mức lớn hơn 0'), findsOneWidget);
+    }
+    final overview = await tester.runAsync(
+      () => BudgetController().fetchOverview(1),
+    );
+    expect(overview!.items, isEmpty);
+  });
+
+  testWidgets('MT-03 mục tiêu 0 đồng bị từ chối', (tester) async {
+    await openForm(tester, const CreateGoalScreen());
+    await tester.enterText(find.byType(TextField).first, 'Laptop');
+    await tester.enterText(find.byType(TextField).last, '0');
+    await press(tester, 'Lưu mục tiêu');
+    expect(find.text('Nhập số tiền lớn hơn 0'), findsOneWidget);
+    expect(await tester.runAsync(GoalController().fetchGoals), isEmpty);
+  });
+
+  testWidgets('MT-06 rút vượt 1 đồng bị chặn và giữ số đã góp', (tester) async {
+    final goals = GoalController();
+    final goal = (await tester.runAsync(() async {
+      await goals.addGoal('Laptop', 1000, null);
+      final goal = (await goals.fetchGoals()).single;
+      await goals.contribute(goal.id, cash, 100, false);
+      return (await goals.fetchGoals()).single;
+    }))!;
+    await openForm(tester, DepositGoalScreen(goal: goal));
+    await press(tester, 'Rút ra');
+    await tester.enterText(find.byType(TextField).first, '101');
+    await press(tester, 'Rút tiền');
+    expect(find.text('Chỉ có thể rút tối đa 100đ'), findsOneWidget);
+    expect((await tester.runAsync(goals.fetchGoals))!.single.saved, 100);
+  });
+
+  testWidgets('CD-02 đổi VND sang USD và giữ số gốc', (tester) async {
+    await tester.runAsync(() => addExpense(25000, firstDay));
+    await openForm(tester, const PreferencesScreen());
+    await press(tester, 'USD – Đô la Mỹ');
+    // Preferences trả giá trị bool sau khi lưu như các form khác.
+    await saveForm(tester, find.byType(PreferencesScreen), find.text('Lưu'));
+    final amount = (await tester.runAsync(transactions.fetchTransactions))!
+        .single
+        .amount;
+    expect(amount, 25000);
+    expect(formatVND(amount), '\$1.00');
+    await openForm(tester, const PreferencesScreen());
+    await press(tester, 'VND – Đồng Việt Nam');
+    await saveForm(tester, find.byType(PreferencesScreen), find.text('Lưu'));
+    expect(formatVND(amount), '25.000đ');
+    expect(
+      (await tester.runAsync(transactions.fetchTransactions))!.single.amount,
+      25000,
+    );
+  });
+
+  testWidgets('MTK-01 form vẫn thao tác được ở màn 360 dp với bàn phím', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+    for (final (screen, action) in [
+      (const LoginScreen(), 'Đăng nhập'),
+      (const AddTransactionScreen(), 'Lưu giao dịch'),
+    ]) {
+      await openForm(tester, screen);
+      await tester.binding.setSurfaceSize(const Size(360, 640));
+      await tester.pumpAndSettle();
+      await tester.showKeyboard(find.byType(TextField).first);
+      await tester.pumpAndSettle();
+      final button = find.text(action);
+      await tester.ensureVisible(button);
+      expect(button.hitTestable(), findsOneWidget);
+      expect(
+        tester.takeException(),
+        isNull,
+        reason: '${screen.runtimeType} ở 360 dp',
+      );
+    }
+  });
+
+  testWidgets('GD-09 và biên tiền: chặn thiếu danh mục rồi lưu đúng 1 đồng', (
     tester,
   ) async {
     await openForm(tester, const AddTransactionScreen());
@@ -462,6 +1103,14 @@ void main() {
     expect(await tester.runAsync(transactions.fetchTransactions), isEmpty);
 
     await tester.enterText(amount, '1');
+    await press(tester, 'Lưu giao dịch');
+    expect(find.text('Vui lòng chọn danh mục'), findsOneWidget);
+    expect(await tester.runAsync(transactions.fetchTransactions), isEmpty);
+    await tester.ensureVisible(find.text('Chọn danh mục'));
+    await tester.tap(find.text('Chọn danh mục'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(food));
+    await tester.pumpAndSettle();
     await saveForm(tester, find.byType(AddTransactionScreen), save);
     expect(find.byType(AddTransactionScreen), findsNothing);
     final saved = await tester.runAsync(transactions.fetchTransactions);

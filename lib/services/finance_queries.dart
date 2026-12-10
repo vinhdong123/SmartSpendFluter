@@ -7,6 +7,20 @@ import '../models/report_models.dart';
 import '../models/wallet_model.dart';
 import 'sqlite_database_service.dart';
 
+const _savedAmountSql = "COALESCE(SUM(CASE c.direction WHEN 'allocate' THEN c.amount ELSE -c.amount END), 0)";
+
+// Dữ liệu cũ có thể đã ẩn mục tiêu khi còn tiền và không đổi số dư ví.
+const walletMovementSql = '''
+    COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'income'), 0)
+    - COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'expense'), 0)
+    + COALESCE((SELECT SUM(amount) FROM transactions WHERE to_wallet_id = w.id AND type = 'transfer'), 0)
+    - COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'transfer'), 0)
+    - COALESCE((SELECT SUM(CASE movement.direction WHEN 'allocate' THEN movement.amount ELSE -movement.amount END)
+        FROM goal_contributions movement JOIN savings_goals g ON g.id = movement.goal_id
+        WHERE movement.wallet_id = w.id AND (g.is_archived = 0 OR
+          (SELECT $_savedAmountSql FROM goal_contributions c WHERE c.goal_id = g.id) = 0)), 0)
+''';
+
 /// Ví, ngân sách, mục tiêu tiết kiệm và báo cáo.
 extension FinanceQueries on SQLiteDatabaseService {
   // ================= WALLETS ================= //
@@ -15,12 +29,7 @@ extension FinanceQueries on SQLiteDatabaseService {
     final db = await readyDatabase;
     final rows = await db.rawQuery('''
       SELECT w.id, w.name, w.type, w.initial_balance,
-        w.initial_balance
-        + COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'income'), 0)
-        - COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'expense'), 0)
-        + COALESCE((SELECT SUM(amount) FROM transactions WHERE to_wallet_id = w.id AND type = 'transfer'), 0)
-        - COALESCE((SELECT SUM(amount) FROM transactions WHERE wallet_id = w.id AND type = 'transfer'), 0)
-        AS balance
+        w.initial_balance + ($walletMovementSql) AS balance
       FROM wallets w
       WHERE w.user_id = ? AND w.is_archived = 0
       ORDER BY w.rowid
@@ -254,7 +263,7 @@ extension FinanceQueries on SQLiteDatabaseService {
     final db = await readyDatabase;
     final rows = await db.rawQuery('''
       SELECT g.id, g.name, g.target_amount, g.deadline,
-        COALESCE(SUM(CASE c.direction WHEN 'allocate' THEN c.amount WHEN 'release' THEN -c.amount ELSE 0 END), 0) AS saved
+        $_savedAmountSql AS saved
       FROM savings_goals g
       LEFT JOIN goal_contributions c ON c.goal_id = g.id
       WHERE g.user_id = ? AND g.is_archived = 0
@@ -290,26 +299,48 @@ extension FinanceQueries on SQLiteDatabaseService {
     required bool isRelease,
     DateTime? date,
   }) async {
+    if (amount <= 0) throw StateError('Nhập số tiền lớn hơn 0.');
+    final userId = uid;
     final db = await readyDatabase;
-    final walletId = await resolveWalletId(walletName);
-    await db.insert('goal_contributions', {
-      'id': 'gc_${DateTime.now().microsecondsSinceEpoch}',
-      'goal_id': goalId,
-      'wallet_id': walletId,
-      'direction': isRelease ? 'release' : 'allocate',
-      'amount': amount,
-      'occurred_on': dbDate(date ?? DateTime.now()),
+    await db.transaction((txn) async {
+      final goals = await txn.rawQuery('''
+        SELECT $_savedAmountSql AS saved
+        FROM savings_goals g LEFT JOIN goal_contributions c ON c.goal_id = g.id
+        WHERE g.id = ? AND g.user_id = ? AND g.is_archived = 0
+        GROUP BY g.id
+      ''', [goalId, userId]);
+      if (goals.isEmpty) throw StateError('Không tìm thấy mục tiêu.');
+      final saved = goals.single['saved'] as int;
+      if (isRelease && amount > saved) {
+        throw StateError('Chỉ có thể rút tối đa ${formatVND(saved)}.');
+      }
+      final wallets = await txn.query(
+        'wallets',
+        columns: ['id'],
+        where: 'user_id = ? AND name = ? AND is_archived = 0',
+        whereArgs: [userId, walletName],
+        limit: 1,
+      );
+      if (wallets.isEmpty) throw StateError('Không tìm thấy ví đã chọn.');
+      await txn.insert('goal_contributions', {
+        'id': 'gc_${DateTime.now().microsecondsSinceEpoch}',
+        'goal_id': goalId,
+        'wallet_id': wallets.single['id'],
+        'direction': isRelease ? 'release' : 'allocate',
+        'amount': amount,
+        'occurred_on': dbDate(date ?? DateTime.now()),
+      });
     });
   }
 
   Future<void> archiveGoal(String goalId) async {
     final db = await readyDatabase;
-    await db.update(
-      'savings_goals',
-      {'is_archived': 1},
-      where: 'id = ? AND user_id = ?',
-      whereArgs: [goalId, uid],
-    );
+    final changed = await db.rawUpdate('''
+      UPDATE savings_goals SET is_archived = 1
+      WHERE id = ? AND user_id = ? AND
+        (SELECT $_savedAmountSql FROM goal_contributions c WHERE c.goal_id = savings_goals.id) = 0
+    ''', [goalId, uid]);
+    if (changed == 0) throw StateError('Hãy rút hết tiền còn lại trước khi xóa mục tiêu.');
   }
 
   // ================= REPORTS ================= //

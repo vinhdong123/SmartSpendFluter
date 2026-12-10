@@ -1,3 +1,5 @@
+import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuthException;
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user_model.dart';
 import '../services/extra_queries.dart';
@@ -118,6 +120,36 @@ class AuthRepository {
   }
 
   static const Duration resetLinkLifetime = Duration(minutes: 30);
+
+  Future<UserModel?> loginWithGoogle() async {
+    try {
+      final user = await _firebaseAuth.signInWithGoogle();
+      await _localStorage.saveUserSession(user);
+      return user;
+    } on GoogleSignInException catch (e) {
+      if (e.code == GoogleSignInExceptionCode.canceled) return null;
+      if (e.code == GoogleSignInExceptionCode.clientConfigurationError ||
+          e.code == GoogleSignInExceptionCode.providerConfigurationError) {
+        throw const AuthException('Đăng nhập Google chưa được cấu hình cho bản ứng dụng này.');
+      }
+      throw const AuthException('Không thể đăng nhập Google. Vui lòng thử lại.');
+    } on FirebaseAuthException catch (e) {
+      switch (e.code) {
+        case 'popup-closed-by-user':
+        case 'cancelled-popup-request':
+          return null;
+        case 'google-firebase-unavailable':
+        case 'operation-not-allowed':
+          throw const AuthException('Đăng nhập Google chưa được cấu hình cho bản ứng dụng này.');
+        case 'operation-not-supported-in-this-environment':
+          throw const AuthException('Thiết bị này chưa hỗ trợ đăng nhập Google.');
+        case 'network-request-failed':
+          throw const AuthException('Không có kết nối mạng. Vui lòng thử lại.');
+        default:
+          throw const AuthException('Không thể đăng nhập Google. Vui lòng thử lại.');
+      }
+    }
+  }
 
   /// Yêu cầu đặt lại mật khẩu.
   /// * Tài khoản Firebase: gửi email chứa liên kết đặt lại.
