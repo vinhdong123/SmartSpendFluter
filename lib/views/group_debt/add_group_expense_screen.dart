@@ -24,6 +24,10 @@ class _AddGroupExpenseScreenState extends State<AddGroupExpenseScreen> {
   late final Map<String, TextEditingController> _custom = {
     for (final m in widget.group.members) m.id: TextEditingController(),
   };
+  late final Map<String, TextEditingController> _contributions = {
+    for (final m in widget.group.members) m.id: TextEditingController(),
+  };
+  bool _multiplePayers = false;
   int _mode = 0; // 0 chia đều, 1 theo số tiền, 2 theo %
   DateTime _date = DateTime.now();
   String? _amountError;
@@ -33,13 +37,17 @@ class _AddGroupExpenseScreenState extends State<AddGroupExpenseScreen> {
   void dispose() {
     _amount.dispose();
     _desc.dispose();
-    for (final c in _custom.values) {
+    for (final c in [..._custom.values, ..._contributions.values]) {
       c.dispose();
     }
     super.dispose();
   }
 
   int get _total => parseAmount(_amount.text);
+  Map<String, int> get _paidAmounts {
+    final amounts = _contributions.map((id, field) => MapEntry(id, parseAmount(field.text)));
+    return amounts..removeWhere((_, amount) => amount == 0);
+  }
 
   /// Số tiền mỗi người khi chia đều.
   Map<String, int> _equalShares() {
@@ -87,6 +95,7 @@ class _AddGroupExpenseScreenState extends State<AddGroupExpenseScreen> {
   }
 
   Future<void> _save() async {
+    if (_saving) return;
     final total = _total;
     final desc = _desc.text.trim();
     if (total <= 0) {
@@ -95,6 +104,11 @@ class _AddGroupExpenseScreenState extends State<AddGroupExpenseScreen> {
     }
     if (desc.isEmpty) {
       showSnack(context, 'Nhập nội dung khoản chi', isError: true);
+      return;
+    }
+    final payments = _multiplePayers ? _paidAmounts : null;
+    if (payments != null && payments.values.fold(0, (sum, value) => sum + value) != total) {
+      showSnack(context, 'Tổng tiền đã ứng phải bằng ${formatVND(total)}', isError: true);
       return;
     }
     final r = _compute();
@@ -109,7 +123,8 @@ class _AddGroupExpenseScreenState extends State<AddGroupExpenseScreen> {
         groupId: widget.group.id,
         description: desc,
         amount: total,
-        paidBy: _payerId,
+        paidBy: payments?.keys.first ?? _payerId,
+        contributions: payments,
         participants: r.shares.keys.toList(),
         date: _date,
         shares: _mode == 0 ? null : r.shares,
@@ -143,7 +158,24 @@ class _AddGroupExpenseScreenState extends State<AddGroupExpenseScreen> {
             onChanged: (_) => setState(() => _amountError = null),
           ),
           LabeledInput(label: 'Nội dung', controller: _desc, icon: Icons.notes_rounded, hint: 'Ví dụ: Khách sạn 2 đêm'),
-          LabeledSelect(
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Nhiều người ứng tiền'),
+            value: _multiplePayers,
+            onChanged: (value) => setState(() => _multiplePayers = value),
+          ),
+          if (_multiplePayers) ...[
+            for (final member in g.members)
+              LabeledInput(
+                label: 'Tiền ${member.displayName} đã ứng',
+                controller: _contributions[member.id]!,
+                icon: Icons.person_outline_rounded,
+                amount: true,
+                hint: '0',
+                onChanged: (_) => setState(() {}),
+              ),
+            Text('Đã ứng ${formatVND(_paidAmounts.values.fold(0, (sum, value) => sum + value))} / ${formatVND(_total)}'),
+          ] else LabeledSelect(
             label: 'Người trả',
             icon: Icons.person_outline_rounded,
             value: g.memberName(_payerId),
@@ -154,7 +186,7 @@ class _AddGroupExpenseScreenState extends State<AddGroupExpenseScreen> {
                 selected: _payerId,
                 options: [for (final m in g.members) PickerOption(m.displayName, m.id, icon: Icons.person_outline_rounded)],
               );
-              if (p != null) setState(() => _payerId = p.value);
+              if (p != null && mounted) setState(() => _payerId = p.value);
             },
           ),
           LabeledSelect(

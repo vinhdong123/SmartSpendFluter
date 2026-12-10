@@ -107,6 +107,100 @@ void main() {
     receiptPath: receiptPath,
   );
 
+  test('Thêm tên offline và chia đều khoản chi có hai người ứng', () async {
+    final groups = GroupDebtController();
+    final id = await groups.createGroup('Đi chơi', ['Bình']);
+    await groups.addMember(id, '  Chi  ');
+    final group = (await groups.fetchGroup(id))!;
+    final me = group.me!.id;
+    final binh = group.members.singleWhere((member) => member.name == 'Bình').id;
+    final chi = group.members.singleWhere((member) => member.name == 'Chi').id;
+    final otherId = await groups.createGroup('Nhóm khác', ['Dũng']);
+    final outsider = (await groups.fetchGroup(otherId))!.members.last.id;
+
+    Future<void> addExpense(Map<String, int> contributions) => groups.addGroupExpense(
+      groupId: id,
+      description: 'Ăn trưa',
+      amount: 301,
+      paidBy: me,
+      participants: [me, binh, chi],
+      date: firstDay,
+      contributions: contributions,
+    );
+
+    await expectLater(addExpense({me: 200, binh: 100}), throwsArgumentError);
+    await expectLater(addExpense({me: 200, outsider: 101}), throwsArgumentError);
+    expect((await groups.fetchGroup(id))!.expenses, isEmpty);
+    await addExpense({me: 180, binh: 121});
+    final saved = (await groups.fetchGroup(id))!;
+    expect(saved.totalExpense, 301);
+    expect(saved.expenses.single.paidAmounts, {me: 180, binh: 121});
+    expect(saved.balances, {me: 79, binh: 21, chi: -100});
+    expect(saved.suggestions.map((payment) => payment.amount), [79, 21]);
+    for (final payment in saved.suggestions) {
+      await groups.settle(id, payment);
+    }
+    expect((await groups.fetchGroup(id))!.suggestions, isEmpty);
+  });
+
+  test('Trả góp giữ ngày gốc cuối tháng và nhắc số tiền kỳ còn lại', () async {
+    final debts = GroupDebtController();
+    final notifications = NotificationController();
+    await sqlite.addDebt(
+      counterparty: 'HD Bank',
+      isBorrowed: true,
+      amount: 250,
+      openedOn: DateTime(2024, 1, 1),
+      dueOn: DateTime(2024, 1, 31),
+      installmentAmount: 100,
+    );
+    final first = (await debts.fetchDebts()).single;
+    expect(first.scheduledPayment, 100);
+    await expectLater(debts.payDebt(first, 99, cash), throwsArgumentError);
+    await debts.payDebt(first, 100, cash, first.dueOn);
+    await expectLater(debts.payDebt(first, 100, cash), throwsStateError);
+    final second = (await debts.fetchDebts()).single;
+    expect(second.dueOn, DateTime(2024, 2, 29));
+    expect(second.remaining, 150);
+    await debts.payDebt(second, 100, cash, second.dueOn);
+
+    final last = (await debts.fetchDebts()).single;
+    expect(last.dueOn, DateTime(2024, 3, 31));
+    expect(last.scheduledPayment, 50);
+    final reminder = (await notifications.load()).singleWhere(
+      (item) => item.debt?.id == last.id,
+    );
+    expect(reminder.subtitle, 'Kỳ này ${formatVND(50)} · Hạn 31/03');
+    await debts.payDebt(last, 50, cash, last.dueOn);
+    expect((await debts.fetchDebts()).single.isSettled, isTrue);
+    expect((await notifications.load()).any((item) => item.debt != null), isFalse);
+    expect((await debts.fetchPayments(last.id)).map((p) => p.amount), [50, 100, 100]);
+
+    final lastExpense = (await sqlite.getAllTransactions()).singleWhere(
+      (tx) => tx.amount == 50,
+    );
+    await sqlite.deleteTransaction(lastExpense.id);
+    final restored = (await debts.fetchDebts()).single;
+    expect(restored.dueOn, DateTime(2024, 3, 31));
+    expect(restored.scheduledPayment, 50);
+  });
+
+  test('Khoản nợ trả một lần yêu cầu thanh toán toàn bộ', () async {
+    final debts = GroupDebtController();
+    await debts.addDebt(
+      counterparty: 'An',
+      isBorrowed: true,
+      amount: 250,
+      installmentAmount: 0,
+    );
+    final debt = (await debts.fetchDebts()).single;
+    expect(debt.dueOn, isNull);
+    await expectLater(debts.payDebt(debt, 100, cash), throwsArgumentError);
+    await debts.payDebt(debt, 250, cash);
+    expect((await debts.fetchDebts()).single.isSettled, isTrue);
+    expect((await debts.fetchPayments(debt.id)).single.amount, 250);
+  });
+
   test('QA-01 yêu cầu đặt lại mật khẩu cho địa chỉ chưa đăng ký', () async {
     const email = 'missing-qa@example.com';
     final auth = AuthRepository.instance;

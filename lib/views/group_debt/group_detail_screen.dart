@@ -43,14 +43,19 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
   }
 
   Future<void> _deleteExpense(GroupExpenseModel e) async {
+    final payments = e.paidAmounts;
+    final group = _group!;
+    final payers = payments.entries
+        .map((entry) => '${group.memberName(entry.key)} · ${formatVND(entry.value)}')
+        .join('\n');
     final ok = await confirmDialog(
       context,
-      title: 'Xóa khoản chi "${e.description}"?',
-      message: 'Công nợ của nhóm sẽ được tính lại.',
+      title: e.description,
+      message: '$payers\n\nNếu xóa khoản chi này, công nợ của nhóm sẽ được tính lại.',
       confirmLabel: 'Xóa',
       destructive: true,
     );
-    if (!ok) return;
+    if (!ok || !mounted) return;
     await runGuarded(context, () => _controller.deleteGroupExpense(e.id));
     _load();
   }
@@ -137,7 +142,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
                     onTap: () => _deleteExpense(e),
                     leading: const IconBadge(icon: Icons.receipt_long_outlined, size: 48),
                     title: e.description,
-                    subtitle: '${g.memberName(e.paidByMemberId)} trả · ${formatDayMonth(e.date)}',
+                    subtitle: '${e.paidAmounts.length > 1 ? '${e.paidAmounts.length} người ứng tiền' : '${g.memberName(e.paidByMemberId)} trả'} · ${formatDayMonth(e.date)}',
                     trailing: Text(formatVND(e.amount),
                         style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: AppColors.textPrimary)),
                   ),
@@ -145,7 +150,7 @@ class _GroupDetailScreenState extends State<GroupDetailScreen> {
             ),
           const Padding(
             padding: EdgeInsets.only(top: 8),
-            child: Text('Chạm vào khoản chi để xóa', style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+              child: Text('Chạm vào khoản chi để xem người ứng tiền', style: TextStyle(fontSize: 12, color: AppColors.textSecondary)),
           ),
         ],
       ),

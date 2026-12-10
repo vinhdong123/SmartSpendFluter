@@ -69,6 +69,9 @@ class RecurringModel {
     }
   }
 
+  static DateTime monthlyOccurrence(DateTime first, int monthOffset) =>
+      _clamped(first.year, first.month + monthOffset, first.day);
+
   static DateTime _clamped(int year, int month, int day) {
     final first = DateTime(year, month, 1);
     final last = DateTime(first.year, first.month + 1, 0).day;

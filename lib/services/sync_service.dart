@@ -385,14 +385,16 @@ class SyncService {
       final qs = await _fs
           .collection('groups')
           .where('memberUids', arrayContains: _uid)
-          .get()
+          .get(const GetOptions(source: Source.server))
           .timeout(_timeout);
 
       final remoteIds = <String>{};
       for (final doc in qs.docs) {
         remoteIds.add(doc.id);
-        final expenses = await doc.reference.collection('expenses').get().timeout(_timeout);
-        final settlements = await doc.reference.collection('settlements').get().timeout(_timeout);
+        final expenses = await doc.reference.collection('expenses')
+            .get(const GetOptions(source: Source.server)).timeout(_timeout);
+        final settlements = await doc.reference.collection('settlements')
+            .get(const GetOptions(source: Source.server)).timeout(_timeout);
         await _applyGroup(db, doc.id, doc.data(), expenses.docs, settlements.docs);
       }
       await _pushMissingGroups(db, remoteIds);
@@ -492,9 +494,11 @@ class SyncService {
       for (final d in expenseDocs) {
         final e = d.data();
         remoteExpenseIds.add(d.id);
+        final contributors = e['payerAmounts'];
         final row = {
           'group_id': gid,
           'paid_by_member_id': e['paidByMemberId'],
+          'payer_amounts': contributors is Map ? jsonEncode(contributors) : null,
           'description': e['description'],
           'amount': (e['amount'] as num).toInt(),
           'occurred_on': e['occurredOn'],
@@ -628,10 +632,12 @@ class SyncService {
       if (rows.isEmpty) return;
       final shareRows = await db.query('group_expense_shares', where: 'expense_id = ?', whereArgs: [expenseId]);
       final e = rows.first;
+      final contributors = e['payer_amounts'] as String?;
       _fs.collection('groups').doc(gid).collection('expenses').doc(expenseId).set({
         'description': e['description'],
         'amount': e['amount'],
         'paidByMemberId': e['paid_by_member_id'],
+        if (contributors != null) 'payerAmounts': jsonDecode(contributors),
         'occurredOn': e['occurred_on'],
         'shares': {for (final s in shareRows) (s['member_id'] as String): s['share_amount']},
         'createdBy': _uid,

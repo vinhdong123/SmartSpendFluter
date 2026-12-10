@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:sqflite/sqflite.dart';
 import '../core/utils/formatters.dart';
@@ -60,9 +61,19 @@ extension SocialQueries on SQLiteDatabaseService {
   }
 
   Future<void> addGroupMember(String groupId, String name) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) throw ArgumentError('Nhập tên thành viên.');
     final db = await readyDatabase;
     await db.transaction((txn) async {
-      await _insertContactMember(txn, groupId, name, 0);
+      final membership = await txn.query(
+        'group_members',
+        columns: ['id'],
+        where: 'group_id = ? AND user_id = ? AND left_at IS NULL',
+        whereArgs: [groupId, uid],
+        limit: 1,
+      );
+      if (membership.isEmpty) throw StateError('Nhóm không còn khả dụng.');
+      await _insertContactMember(txn, groupId, trimmed, 0);
     });
     unawaited(SyncService.instance.upsertGroup(groupId));
   }
@@ -117,6 +128,10 @@ extension SocialQueries on SQLiteDatabaseService {
           amount: (e['amount'] as num).toInt(),
           date: DateTime.tryParse(e['occurred_on'] as String) ?? DateTime.now(),
           paidByMemberId: e['paid_by_member_id'] as String,
+          contributions: switch (e['payer_amounts']) {
+            final String data => Map<String, int>.from(jsonDecode(data) as Map),
+            _ => null,
+          },
         ),
     ];
 
@@ -125,8 +140,12 @@ extension SocialQueries on SQLiteDatabaseService {
       return {for (final r in rows) (r['k'] as String): (r['total'] as num).toInt()};
     }
 
-    final paid = await sumBy(
-        'SELECT paid_by_member_id AS k, SUM(amount) AS total FROM group_expenses WHERE group_id = ? GROUP BY paid_by_member_id');
+    final paid = <String, int>{};
+    for (final expense in expenses) {
+      for (final entry in expense.paidAmounts.entries) {
+        paid.update(entry.key, (amount) => amount + entry.value, ifAbsent: () => entry.value);
+      }
+    }
     final owed = await sumBy('''
         SELECT s.member_id AS k, SUM(s.share_amount) AS total
         FROM group_expense_shares s JOIN group_expenses e ON e.id = s.expense_id
@@ -203,7 +222,16 @@ extension SocialQueries on SQLiteDatabaseService {
     required List<String> participantIds,
     required DateTime date,
     Map<String, int>? shares,
+    Map<String, int>? contributions,
   }) async {
+    final payments = contributions == null ? null : Map.of(contributions);
+    if (payments != null &&
+        (payments.isEmpty ||
+            !payments.containsKey(paidByMemberId) ||
+            payments.values.any((value) => value <= 0) ||
+            payments.values.fold(0, (sum, value) => sum + value) != amount)) {
+      throw ArgumentError('Tổng số tiền đã ứng phải bằng ${formatVND(amount)}.');
+    }
     if (shares != null) {
       final sum = shares.values.fold<int>(0, (a, b) => a + b);
       if (shares.isEmpty || sum != amount) {
@@ -220,10 +248,23 @@ extension SocialQueries on SQLiteDatabaseService {
     final remainder = amount % participantIds.length;
 
     await db.transaction((txn) async {
+      if (payments != null) {
+        final rows = await txn.query(
+          'group_members',
+          columns: ['id'],
+          where: 'group_id = ? AND left_at IS NULL',
+          whereArgs: [groupId],
+        );
+        final members = {for (final row in rows) row['id'] as String};
+        if (!members.containsAll(payments.keys)) {
+          throw ArgumentError('Người ứng tiền phải là thành viên của nhóm.');
+        }
+      }
       await txn.insert('group_expenses', {
         'id': expenseId,
         'group_id': groupId,
         'paid_by_member_id': paidByMemberId,
+        'payer_amounts': payments == null ? null : jsonEncode(payments),
         'description': description.trim(),
         'amount': amount,
         'occurred_on': dbDate(date),
@@ -272,8 +313,18 @@ extension SocialQueries on SQLiteDatabaseService {
 
   Future<List<DebtModel>> getDebts({bool includeArchived = false}) async {
     final db = await readyDatabase;
+    return _loadDebts(db, uid, includeArchived: includeArchived);
+  }
+
+  Future<List<DebtModel>> _loadDebts(
+    DatabaseExecutor db,
+    String userId, {
+    bool includeArchived = false,
+    String? debtId,
+  }) async {
     final rows = await db.rawQuery('''
       SELECT d.id, d.counterparty_name, d.direction, d.principal_amount, d.opened_on, d.due_on, d.note,
+        d.installment_amount,
         COALESCE((
           SELECT SUM(t.amount) FROM debt_payments p
           JOIN transactions t ON t.id = p.transaction_id
@@ -281,8 +332,9 @@ extension SocialQueries on SQLiteDatabaseService {
         ), 0) AS paid
       FROM debts d
       WHERE d.user_id = ? ${includeArchived ? '' : 'AND d.is_archived = 0'}
+        ${debtId == null ? '' : 'AND d.id = ?'}
       ORDER BY d.rowid DESC
-    ''', [uid]);
+    ''', [userId, ?debtId]);
     return rows
         .map((r) => DebtModel(
               id: r['id'] as String,
@@ -292,6 +344,7 @@ extension SocialQueries on SQLiteDatabaseService {
               paid: (r['paid'] as num).toInt(),
               openedOn: DateTime.tryParse(r['opened_on'] as String) ?? DateTime.now(),
               dueOn: r['due_on'] == null ? null : DateTime.tryParse(r['due_on'] as String),
+              installmentAmount: r['installment_amount'] as int?,
               note: r['note'] as String?,
             ))
         .toList();
@@ -305,9 +358,15 @@ extension SocialQueries on SQLiteDatabaseService {
     required int amount,
     required DateTime openedOn,
     DateTime? dueOn,
+    int? installmentAmount,
     String? note,
     String? walletName,
   }) async {
+    if (installmentAmount != null &&
+        (installmentAmount < 0 || installmentAmount > amount ||
+            (installmentAmount > 0 && dueOn == null))) {
+      throw ArgumentError('Kiểm tra số tiền mỗi tháng và hạn kỳ đầu.');
+    }
     final db = await readyDatabase;
     final stamp = DateTime.now().microsecondsSinceEpoch;
     final debtId = 'debt_$stamp';
@@ -342,6 +401,7 @@ extension SocialQueries on SQLiteDatabaseService {
         'opening_transaction_id': txId,
         'opened_on': dbDate(openedOn),
         'due_on': dueOn == null ? null : dbDate(dueOn),
+        'installment_amount': installmentAmount,
         'note': (note ?? '').trim().isEmpty ? null : note!.trim(),
       });
     });
@@ -354,31 +414,44 @@ extension SocialQueries on SQLiteDatabaseService {
     required String walletName,
     DateTime? date,
   }) async {
-    if (amount <= 0 || amount > debt.remaining) {
-      throw ArgumentError('Số tiền phải nằm trong khoảng 1 – ${formatVND(debt.remaining)}.');
-    }
     final db = await readyDatabase;
+    final userId = uid;
     final walletId = await resolveWalletId(walletName);
     final stamp = DateTime.now().microsecondsSinceEpoch;
     final txId = 'tx_dp_$stamp';
     final now = date ?? DateTime.now();
 
     await db.transaction((txn) async {
+      final matches = await _loadDebts(txn, userId, debtId: debt.id);
+      if (matches.isEmpty) throw StateError('Khoản nợ không còn khả dụng.');
+      final current = matches.single;
+      if (amount <= 0 || amount > current.remaining) {
+        throw ArgumentError('Số tiền phải nằm trong khoảng 1 – ${formatVND(current.remaining)}.');
+      }
+      final scheduledPayment = current.scheduledPayment;
+      if (scheduledPayment != null) {
+        if (current.paid != debt.paid || current.dueOn != debt.dueOn) {
+          throw StateError('Khoản nợ đã thay đổi. Kiểm tra lại số tiền và hạn trả.');
+        }
+        if (amount != scheduledPayment) {
+          throw ArgumentError('Số tiền cần thanh toán là ${formatVND(scheduledPayment)}.');
+        }
+      }
       await txn.insert('transactions', {
         'id': txId,
-        'user_id': uid,
+        'user_id': userId,
         'wallet_id': walletId,
-        'category_code': debt.isBorrowed ? 'tra_no' : 'thu_no',
-        'type': debt.isBorrowed ? 'expense' : 'income',
-        'kind': debt.isBorrowed ? 'Trả nợ' : 'Thu nợ',
+        'category_code': current.isBorrowed ? 'tra_no' : 'thu_no',
+        'type': current.isBorrowed ? 'expense' : 'income',
+        'kind': current.isBorrowed ? 'Trả nợ' : 'Thu nợ',
         'amount': amount,
         'occurred_on': dbDate(now),
-        'note': debt.isBorrowed ? 'Trả nợ ${debt.counterparty}' : '${debt.counterparty} trả nợ',
+        'note': current.isBorrowed ? 'Trả nợ ${current.counterparty}' : '${current.counterparty} trả nợ',
         'created_at': now.toIso8601String(),
       });
       await txn.insert('debt_payments', {
         'id': 'dp_$stamp',
-        'debt_id': debt.id,
+        'debt_id': current.id,
         'transaction_id': txId,
       });
     });

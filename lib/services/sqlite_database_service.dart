@@ -24,7 +24,7 @@ class SQLiteDatabaseService {
 
     return await openDatabase(
       path,
-      version: 3,
+      version: 5,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON;');
       },
@@ -43,10 +43,24 @@ class SQLiteDatabaseService {
           return;
         }
         // v2 -> v3: chỉ bổ sung bảng mới, giữ nguyên dữ liệu người dùng.
-        await _createExtraTables(db);
+        if (oldVersion < 3) await _createExtraTables(db);
+        if (oldVersion < 4) await _addDebtInstallments(db);
+        if (oldVersion < 5) {
+          await db.execute('ALTER TABLE group_expenses ADD COLUMN payer_amounts TEXT');
+        }
       },
     );
   }
+
+  Future<void> _addDebtInstallments(Database db) => db.execute('''
+    ALTER TABLE debts ADD COLUMN installment_amount INTEGER CHECK (
+      installment_amount IS NULL OR (
+        typeof(installment_amount) = 'integer'
+        AND installment_amount BETWEEN 0 AND principal_amount
+        AND (installment_amount = 0 OR due_on IS NOT NULL)
+      )
+    );
+  ''');
 
   /// Bảng bổ sung (v3): giao dịch định kỳ, nhắc hóa đơn, mô tả nhóm.
   Future<void> _createExtraTables(Database db) async {
@@ -270,6 +284,8 @@ class SQLiteDatabaseService {
       );
     ''');
 
+    await _addDebtInstallments(db);
+
     // 11. DEBT PAYMENTS
     await db.execute('''
       CREATE TABLE debt_payments (
@@ -310,6 +326,7 @@ class SQLiteDatabaseService {
         id TEXT NOT NULL PRIMARY KEY CHECK (length(trim(id)) > 0),
         group_id TEXT NOT NULL REFERENCES expense_groups(id) ON DELETE RESTRICT,
         paid_by_member_id TEXT NOT NULL,
+        payer_amounts TEXT,
         description TEXT NOT NULL CHECK (length(trim(description)) > 0),
         amount INTEGER NOT NULL CHECK (typeof(amount) = 'integer' AND amount > 0),
         occurred_on TEXT NOT NULL CHECK (
@@ -688,16 +705,30 @@ class SQLiteDatabaseService {
 
   Future<void> updateTransaction(TransactionModel transaction) async {
     final db = await readyDatabase;
+    final userId = _uid;
     final walletId = await _walletIdByName(db, transaction.wallet);
     final row = _transactionRow(transaction, walletId)
       ..remove('id')
       ..remove('user_id');
-    await db.update(
-      'transactions',
-      row,
-      where: 'id = ? AND user_id = ?',
-      whereArgs: [transaction.id, _uid],
-    );
+    await db.transaction((txn) async {
+      final linked = await txn.rawQuery('''
+        SELECT t.amount, t.type
+        FROM debt_payments p JOIN debts d ON d.id = p.debt_id
+        JOIN transactions t ON t.id = p.transaction_id
+        WHERE t.id = ? AND d.user_id = ? AND d.installment_amount IS NOT NULL
+      ''', [transaction.id, userId]);
+      if (linked.isNotEmpty &&
+          (linked.single['amount'] != row['amount'] ||
+              linked.single['type'] != row['type'])) {
+        throw ArgumentError('Để sửa số tiền trả nợ, hãy xóa giao dịch này rồi ghi nhận lại từ khoản nợ.');
+      }
+      await txn.update(
+        'transactions',
+        row,
+        where: 'id = ? AND user_id = ?',
+        whereArgs: [transaction.id, userId],
+      );
+    });
   }
 
   TransactionModel transactionFromRow(Map<String, Object?> map) {

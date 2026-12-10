@@ -92,12 +92,15 @@ class NotificationController {
     for (final d in debts) {
       if (!d.isOverdue && !d.isDueSoon) continue;
       final who = d.counterparty;
+      final amount = d.isMonthly
+          ? 'Kỳ này ${formatVND(d.scheduledPayment!)}'
+          : 'Còn ${formatVND(d.remaining)}';
       out.add(NotificationItem(
         kind: NotifKind.debt,
         title: d.isOverdue
             ? (d.isBorrowed ? 'Khoản nợ $who đã quá hạn' : '$who đã quá hạn trả bạn')
             : (d.isBorrowed ? 'Sắp đến hạn trả $who' : '$who sắp đến hạn trả bạn'),
-        subtitle: 'Còn ${formatVND(d.remaining)} · Hạn ${formatDayMonth(d.dueOn!)}',
+        subtitle: '$amount · Hạn ${formatDayMonth(d.dueOn!)}',
         icon: Icons.handshake_outlined,
         debt: d,
       ));

@@ -14,6 +14,7 @@ class GroupExpenseModel {
   final int amount;
   final DateTime date;
   final String paidByMemberId;
+  final Map<String, int>? contributions;
 
   const GroupExpenseModel({
     required this.id,
@@ -21,7 +22,10 @@ class GroupExpenseModel {
     required this.amount,
     required this.date,
     required this.paidByMemberId,
+    this.contributions,
   });
+
+  Map<String, int> get paidAmounts => contributions ?? {paidByMemberId: amount};
 }
 
 class SettlementSuggestion {

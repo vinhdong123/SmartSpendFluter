@@ -55,7 +55,8 @@ class _PayDebtScreenState extends State<PayDebtScreen> {
   }
 
   Future<void> _save() async {
-    final amount = parseAmount(_amount.text);
+    if (_saving) return;
+    final amount = _debt.scheduledPayment ?? parseAmount(_amount.text);
     if (amount <= 0) {
       setState(() => _error = 'Nhập số tiền lớn hơn 0');
       return;
@@ -71,13 +72,13 @@ class _PayDebtScreenState extends State<PayDebtScreen> {
     setState(() => _saving = true);
     final ok = await runGuarded(context, () => _controller.payDebt(_debt, amount, _wallet!, _date));
     if (!mounted) return;
-    setState(() => _saving = false);
     if (ok) {
       _changed = true;
       _amount.clear();
       showSnack(context, 'Đã ghi nhận ${formatVND(amount)}');
-      await _load();
     }
+    await _load();
+    if (mounted) setState(() => _saving = false);
   }
 
   Future<void> _remove() async {
@@ -97,6 +98,8 @@ class _PayDebtScreenState extends State<PayDebtScreen> {
   Widget build(BuildContext context) {
     final d = _debt;
     final borrowed = d.isBorrowed;
+    final due = d.dueOn;
+    final scheduledPayment = d.scheduledPayment;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -129,8 +132,13 @@ class _PayDebtScreenState extends State<PayDebtScreen> {
                           children: [
                             Text(borrowed ? 'Nợ ${d.counterparty}' : 'Cho ${d.counterparty} vay',
                                 style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: AppColors.textPrimary)),
-                            Text(d.dueOn == null ? 'Không có hạn' : 'Hạn ${formatDate(d.dueOn!)}',
-                                style: TextStyle(fontSize: 13, color: d.isOverdue ? AppColors.expense : AppColors.textSecondary)),
+                            if (!d.isSettled)
+                              Text(
+                                due == null
+                                    ? 'Không có hạn'
+                                    : '${d.isMonthly ? 'Hạn kỳ này' : 'Hạn'} ${formatDate(due)}',
+                                style: TextStyle(fontSize: 13, color: d.isOverdue ? AppColors.expense : AppColors.textSecondary),
+                              ),
                           ],
                         ),
                       ),
@@ -151,17 +159,26 @@ class _PayDebtScreenState extends State<PayDebtScreen> {
                 child: InfoBanner(icon: Icons.check_rounded, tone: BannerTone.success, title: 'Đã tất toán', subtitle: 'Khoản này không còn dư nợ'),
               )
             else ...[
-              LabeledInput(
-                label: borrowed ? 'Số tiền trả lần này' : 'Số tiền thu lần này',
-                controller: _amount,
-                icon: Icons.attach_money_rounded,
-                amount: true,
-                hint: '0',
-                errorText: _error,
-                onChanged: (_) {
-                  if (_error != null) setState(() => _error = null);
-                },
-              ),
+              if (scheduledPayment != null)
+                LabeledSelect(
+                  label: d.isMonthly ? 'Số tiền kỳ này' : 'Số tiền thanh toán một lần',
+                  icon: Icons.attach_money_rounded,
+                  value: formatVND(scheduledPayment),
+                  onTap: null,
+                  showChevron: false,
+                )
+              else
+                LabeledInput(
+                  label: borrowed ? 'Số tiền trả lần này' : 'Số tiền thu lần này',
+                  controller: _amount,
+                  icon: Icons.attach_money_rounded,
+                  amount: true,
+                  hint: '0',
+                  errorText: _error,
+                  onChanged: (_) {
+                    if (_error != null) setState(() => _error = null);
+                  },
+                ),
               LabeledSelect(
                 label: borrowed ? 'Trả từ ví' : 'Nhận vào ví',
                 icon: Icons.account_balance_wallet_outlined,

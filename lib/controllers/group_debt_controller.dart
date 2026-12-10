@@ -28,9 +28,11 @@ class GroupDebtController {
     required List<String> participants,
     required DateTime date,
     Map<String, int>? shares,
+    Map<String, int>? contributions,
   }) =>
       _sqlite.addGroupExpense(
         shares: shares,
+        contributions: contributions,
         groupId: groupId,
         description: description,
         amount: amount,
@@ -53,6 +55,7 @@ class GroupDebtController {
     required bool isBorrowed,
     required int amount,
     DateTime? dueOn,
+    int? installmentAmount,
     String? note,
     String? walletName,
   }) =>
@@ -62,6 +65,7 @@ class GroupDebtController {
         amount: amount,
         openedOn: DateTime.now(),
         dueOn: dueOn,
+        installmentAmount: installmentAmount,
         note: note,
         walletName: walletName,
       ));

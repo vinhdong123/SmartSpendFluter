@@ -177,9 +177,9 @@ void main() {
     );
     await ui.enter(tester, 0, 'Chuyến đi cuối tuần');
     await press(tester, 'Tạo nhóm');
-    await waitFor(tester, find.text('Mời thành viên'));
+    await waitFor(tester, find.text('Thêm thành viên'));
     await ui.enter(tester, 0, 'Bình');
-    await press(tester, 'Gửi lời mời');
+    await press(tester, 'Thêm vào nhóm');
     await waitFor(tester, find.text('Bình'));
     await ui.dismissMessage(tester);
     await back(tester);
@@ -188,9 +188,13 @@ void main() {
     await press(tester, 'Thêm chi phí nhóm');
     await ui.enter(tester, 0, '300000');
     await ui.enter(tester, 1, 'Tiền đi chung');
+    await press(tester, 'Nhiều người ứng tiền');
+    await ui.enter(tester, 2, '250000');
+    await ui.enter(tester, 3, '50000');
     await waitFor(tester, find.text('150.000đ'));
     expect(find.text('150.000đ'), findsNWidgets(2));
     await press(tester, 'Lưu chi phí');
+    await waitFor(tester, find.textContaining('2 người ứng tiền'));
     await press(tester, 'Xem chi tiết & cân đối công nợ');
     await press(tester, 'Ghi nhận thanh toán');
     await ui.confirm(tester, 'Ghi nhận');
@@ -199,18 +203,20 @@ void main() {
     await back(tester);
     await back(tester);
     debugPrint(
-      'DEMO-05 Tạo nhóm cục bộ, thêm Bình, chia đều 300.000đ và tất toán phần 150.000đ đạt.',
+      'DEMO-05 Thêm Bình bằng tên, hai người ứng 300.000đ, chia đều và tất toán chênh lệch 100.000đ.',
     );
 
     await press(tester, 'Khoản nợ');
     await press(tester, 'Thêm khoản nợ');
     await ui.enter(tester, 0, 'Lan');
     await ui.enter(tester, 1, '300000');
+    await press(tester, 'Trả hằng tháng');
+    await ui.enter(tester, 2, '100000');
     await press(tester, 'Không ghi vào ví');
     await press(tester, ui.cash);
     await press(tester, 'Lưu khoản nợ');
     await press(tester, 'Nợ Lan');
-    await ui.enter(tester, 0, '100000');
+    expect(find.text('Số tiền kỳ này'), findsOneWidget);
     await press(tester, 'Ghi nhận thanh toán');
     await waitFor(tester, find.text('Lần 1'));
     expect((await ui.groups.fetchDebts()).single.remaining, 200000);

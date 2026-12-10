@@ -18,6 +18,7 @@ class _InviteMemberScreenState extends State<InviteMemberScreen> {
   final _input = TextEditingController();
   GroupDetail? _group;
   bool _sending = false;
+  bool _byEmail = false;
 
   @override
   void initState() {
@@ -37,26 +38,27 @@ class _InviteMemberScreenState extends State<InviteMemberScreen> {
   }
 
   Future<void> _invite() async {
+    if (_sending) return;
     final text = _input.text.trim();
     if (text.isEmpty) {
-      showSnack(context, 'Nhập email hoặc tên người cần mời', isError: true);
+      showSnack(context, _byEmail ? 'Nhập email người cần mời' : 'Nhập tên thành viên', isError: true);
+      return;
+    }
+    if (_byEmail && !_controller.canShareGroups) {
+      showSnack(context, 'Đăng nhập Firebase để mời bằng email.', isError: true);
       return;
     }
     setState(() => _sending = true);
     try {
       String message;
-      if (text.contains('@') && _controller.canShareGroups) {
+      if (_byEmail) {
         final name = await _controller.addMemberByEmail(widget.groupId, text);
         message = 'Đã thêm $name vào nhóm';
       } else {
-        // Không có tài khoản / chưa đăng nhập Firebase: thêm như người liên hệ trên máy.
-        if (text.contains('@')) {
-          message = 'Đã thêm "$text" như người liên hệ (đăng nhập Firebase để mời người dùng thật qua email)';
-        } else {
-          message = 'Đã thêm $text vào nhóm';
-        }
         await _controller.addMember(widget.groupId, text);
+        message = 'Đã thêm $text vào nhóm';
       }
+      if (!mounted) return;
       _input.clear();
       await _load();
       if (mounted) showSnack(context, message);
@@ -71,18 +73,31 @@ class _InviteMemberScreenState extends State<InviteMemberScreen> {
   Widget build(BuildContext context) {
     final g = _group;
     return SubPage(
-      title: 'Mời thành viên',
-      bottom: BottomPrimary(text: 'Gửi lời mời', onPressed: _invite, loading: _sending),
+      title: 'Thêm thành viên',
+      bottom: BottomPrimary(
+        text: _byEmail ? 'Gửi lời mời' : 'Thêm vào nhóm',
+        onPressed: _invite,
+        loading: _sending,
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          SegmentedTabs(
+            labels: const ['Nhập tên', 'Mời qua email'],
+            selected: _byEmail ? 1 : 0,
+            onChanged: (index) {
+              if (_sending) return;
+              _input.clear();
+              setState(() => _byEmail = index == 1);
+            },
+          ),
           LabeledInput(
-            label: 'Email hoặc tên thành viên',
+            label: _byEmail ? 'Email thành viên' : 'Tên thành viên',
             controller: _input,
             icon: Icons.person_add_alt_outlined,
-            hint: 'minh@email.com',
-            keyboardType: TextInputType.emailAddress,
-            capitalization: TextCapitalization.none,
+            hint: _byEmail ? 'minh@email.com' : 'Ví dụ: Minh',
+            keyboardType: _byEmail ? TextInputType.emailAddress : TextInputType.name,
+            capitalization: _byEmail ? TextCapitalization.none : TextCapitalization.words,
           ),
           const SectionLabel('Thành viên hiện tại'),
           if (g == null)
