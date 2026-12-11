@@ -10,6 +10,7 @@ import '../models/bill_model.dart';
 import '../models/recurring_model.dart';
 import '../models/transaction_model.dart';
 import 'finance_queries.dart';
+import 'local_password.dart';
 import 'sqlite_database_service.dart';
 import 'sync_service.dart';
 
@@ -104,13 +105,16 @@ extension ExtraQueries on SQLiteDatabaseService {
     final dest = p.join(folder.path, '${transactionId}_${DateTime.now().millisecondsSinceEpoch}$ext');
     await File(sourcePath).copy(dest);
 
-    await db.delete('attachments', where: 'transaction_id = ?', whereArgs: [transactionId]);
-    await db.insert('attachments', {
-      'id': 'att_${DateTime.now().microsecondsSinceEpoch}',
-      'transaction_id': transactionId,
-      'file_uri': dest,
-      'mime_type': ext.toLowerCase() == '.png' ? 'image/png' : 'image/jpeg',
+    await db.transaction((txn) async {
+      await txn.delete('attachments', where: 'transaction_id = ?', whereArgs: [transactionId]);
+      await txn.insert('attachments', {
+        'id': 'att_${DateTime.now().microsecondsSinceEpoch}',
+        'transaction_id': transactionId,
+        'file_uri': dest,
+        'mime_type': ext.toLowerCase() == '.png' ? 'image/png' : 'image/jpeg',
+      });
     });
+    SyncService.instance.markDirty();
   }
 
   Future<String?> getReceiptPath(String transactionId) async {
@@ -132,6 +136,7 @@ extension ExtraQueries on SQLiteDatabaseService {
     final db = await readyDatabase;
     final path = await getReceiptPath(transactionId);
     await db.delete('attachments', where: 'transaction_id = ?', whereArgs: [transactionId]);
+    SyncService.instance.markDirty();
     if (path != null) {
       try {
         await File(path).delete();
@@ -266,7 +271,7 @@ extension ExtraQueries on SQLiteDatabaseService {
         await txn.update('recurring_transactions', {'next_on': dbDate(next)}, where: 'id = ?', whereArgs: [id]);
       });
     }
-    if (created > 0) SyncService.instance.markDirty();
+    if (rows.isNotEmpty) SyncService.instance.markDirty();
     return created;
   }
 
@@ -370,8 +375,8 @@ extension ExtraQueries on SQLiteDatabaseService {
     final rows = await db.query(
       'users',
       columns: ['id'],
-      where: 'LOWER(email) = ?',
-      whereArgs: [email.trim().toLowerCase()],
+      where: 'LOWER(email) = ? AND password_hash <> ?',
+      whereArgs: [email.trim().toLowerCase(), LocalPassword.disabled],
       limit: 1,
     );
     return rows.isEmpty ? null : rows.first['id'] as String;
@@ -381,9 +386,9 @@ extension ExtraQueries on SQLiteDatabaseService {
     final db = await database;
     await db.update(
       'users',
-      {'password_hash': newPassword},
-      where: 'LOWER(email) = ?',
-      whereArgs: [email.trim().toLowerCase()],
+      {'password_hash': await LocalPassword.hash(newPassword)},
+      where: 'LOWER(email) = ? AND password_hash <> ?',
+      whereArgs: [email.trim().toLowerCase(), LocalPassword.disabled],
     );
   }
 }

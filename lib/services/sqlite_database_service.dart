@@ -4,6 +4,7 @@ import '../models/user_model.dart';
 import '../models/transaction_model.dart';
 import '../core/constants/categories.dart';
 import '../core/utils/formatters.dart';
+import 'local_password.dart';
 import 'sync_service.dart';
 
 class SQLiteDatabaseService {
@@ -24,9 +25,10 @@ class SQLiteDatabaseService {
 
     return await openDatabase(
       path,
-      version: 5,
+      version: 6,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON;');
+        await db.execute('PRAGMA secure_delete = ON;');
       },
       onCreate: _onCreate,
       onUpgrade: (db, oldVersion, newVersion) async {
@@ -48,8 +50,26 @@ class SQLiteDatabaseService {
         if (oldVersion < 5) {
           await db.execute('ALTER TABLE group_expenses ADD COLUMN payer_amounts TEXT');
         }
+        if (oldVersion < 6) await _migrateLocalPasswords(db);
       },
     );
+  }
+
+  Future<void> _migrateLocalPasswords(Database db) async {
+    final rows = await db.query(
+      'users',
+      columns: ['id', 'password_hash'],
+      where: 'password_hash <> ?',
+      whereArgs: [LocalPassword.disabled],
+    );
+    for (final row in rows) {
+      final id = row['id'] as String;
+      final password = row['password_hash'] as String;
+      final hash = id == 'default_user'
+          ? LocalPassword.disabled
+          : await LocalPassword.hash(password);
+      await db.update('users', {'password_hash': hash}, where: 'id = ?', whereArgs: [id]);
+    }
   }
 
   Future<void> _addDebtInstallments(Database db) => db.execute('''
@@ -516,7 +536,7 @@ class SQLiteDatabaseService {
     // Seed default system user & default wallet to satisfy foreign key constraints
     await db.execute('''
       INSERT OR IGNORE INTO users (id, email, display_name, password_hash)
-      VALUES ('default_user', 'user@smartspend.vn', 'Người dùng', '123456');
+      VALUES ('default_user', 'user@smartspend.vn', 'Người dùng', '*');
     ''');
     await db.execute('''
       INSERT OR IGNORE INTO wallets (id, user_id, name, type, initial_balance)
@@ -595,6 +615,7 @@ class SQLiteDatabaseService {
   /// Insert user
   Future<void> insertUser(UserModel user, String password) async {
     final db = await database;
+    final hash = await LocalPassword.hash(password);
     final validId = user.uid.trim().isEmpty ? 'user_${DateTime.now().millisecondsSinceEpoch}' : user.uid.trim();
     final validEmail = user.email.trim().isEmpty ? '$validId@smartspend.vn' : user.email.trim().toLowerCase();
     final validName = user.fullName.trim().isEmpty ? 'User' : user.fullName.trim();
@@ -605,7 +626,7 @@ class SQLiteDatabaseService {
         'id': validId,
         'display_name': validName,
         'email': validEmail,
-        'password_hash': password.isEmpty ? '123456' : password,
+        'password_hash': hash,
         'created_at': user.createdAt.toIso8601String(),
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
@@ -618,12 +639,14 @@ class SQLiteDatabaseService {
     final db = await database;
     final maps = await db.query(
       'users',
-      where: 'LOWER(email) = ? AND password_hash = ?',
-      whereArgs: [email.trim().toLowerCase(), password],
+      where: 'LOWER(email) = ?',
+      whereArgs: [email.trim().toLowerCase()],
+      limit: 1,
     );
 
     if (maps.isNotEmpty) {
       final row = maps.first;
+      if (!await LocalPassword.verify(password, row['password_hash'] as String)) return null;
       return UserModel(
         uid: row['id'] as String,
         fullName: row['display_name'] as String,

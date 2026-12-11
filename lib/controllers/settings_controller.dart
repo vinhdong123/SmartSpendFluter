@@ -9,19 +9,20 @@ class CategoryController {
   final SQLiteDatabaseService _sqlite = SQLiteDatabaseService.instance;
 
   Future<void> add(String label, bool isIncome, String iconKey) async {
-    await Categories.add(label: label, isIncome: isIncome, iconKey: iconKey);
+    await markSynced(Categories.add(label: label, isIncome: isIncome, iconKey: iconKey));
   }
 
   Future<void> update(CategoryInfo c, String label, String iconKey) async {
     final old = await Categories.update(code: c.code, label: label, iconKey: iconKey);
     if (old != label.trim()) {
-      await markSynced(_sqlite.applyCategoryRename(code: c.code, oldLabel: old, newLabel: label.trim()));
+      await _sqlite.applyCategoryRename(code: c.code, oldLabel: old, newLabel: label.trim());
     }
+    SyncService.instance.markDirty();
   }
 
   Future<void> delete(CategoryInfo c) async {
-    await markSynced(_sqlite.applyCategoryDelete(c.code));
-    await Categories.remove(c.code);
+    await _sqlite.applyCategoryDelete(c.code);
+    await markSynced(Categories.remove(c.code));
   }
 }
 
@@ -51,11 +52,12 @@ class RecurringController {
       note: note,
     );
     await _sqlite.processRecurring();
+    SyncService.instance.markDirty();
   }
 
-  Future<void> setActive(String id, bool active) => _sqlite.setRecurringActive(id, active);
+  Future<void> setActive(String id, bool active) => markSynced(_sqlite.setRecurringActive(id, active));
 
-  Future<void> delete(String id) => _sqlite.deleteRecurring(id);
+  Future<void> delete(String id) => markSynced(_sqlite.deleteRecurring(id));
 }
 
 class BillController {
@@ -64,9 +66,9 @@ class BillController {
   Future<List<BillModel>> fetch() => _sqlite.getBills();
 
   Future<void> save({String? id, required String title, required int amount, required DateTime dueOn, required bool repeatMonthly}) =>
-      _sqlite.saveBill(id: id, title: title, amount: amount, dueOn: dueOn, repeatMonthly: repeatMonthly);
+      markSynced(_sqlite.saveBill(id: id, title: title, amount: amount, dueOn: dueOn, repeatMonthly: repeatMonthly));
 
-  Future<void> delete(String id) => _sqlite.deleteBill(id);
+  Future<void> delete(String id) => markSynced(_sqlite.deleteBill(id));
 
   Future<void> pay(BillModel bill, String wallet) => _sqlite.payBill(bill, wallet);
 }
