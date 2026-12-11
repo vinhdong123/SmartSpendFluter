@@ -402,6 +402,10 @@ void main() {
     );
     expect(user.fullName, 'An');
     expect(user.email, email);
+    final database = await sqlite.database;
+    final row = (await database.query('users', where: 'id = ?', whereArgs: [user.uid])).single;
+    expect(row['password_hash'], startsWith(r'pbkdf2-sha256-v1$'));
+    expect(row['password_hash'], isNot(password));
     expect((await auth.getSavedSession())?.uid, user.uid);
     await expectLater(
       auth.register(fullName: 'Bình', email: email, password: password),
@@ -765,6 +769,17 @@ void main() {
         await auth.login(email: email, password: newPassword),
         isA<UserModel>(),
       );
+      expect((await auth.requestPasswordReset(email)).canResetHere, isTrue);
+      await auth.resetPasswordLocal(email: email, newPassword: password);
+      await expectLater(
+        auth.login(email: email, password: newPassword),
+        throwsA(isA<AuthException>()),
+      );
+      expect(await auth.login(email: email, password: password), isA<UserModel>());
+      final database = await sqlite.database;
+      final row = (await database.query('users', where: 'email = ?', whereArgs: [email])).single;
+      expect(row['password_hash'], startsWith(r'pbkdf2-sha256-v1$'));
+      expect(row['password_hash'], isNot(password));
     },
   );
 
