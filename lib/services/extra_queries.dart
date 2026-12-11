@@ -104,13 +104,16 @@ extension ExtraQueries on SQLiteDatabaseService {
     final dest = p.join(folder.path, '${transactionId}_${DateTime.now().millisecondsSinceEpoch}$ext');
     await File(sourcePath).copy(dest);
 
-    await db.delete('attachments', where: 'transaction_id = ?', whereArgs: [transactionId]);
-    await db.insert('attachments', {
-      'id': 'att_${DateTime.now().microsecondsSinceEpoch}',
-      'transaction_id': transactionId,
-      'file_uri': dest,
-      'mime_type': ext.toLowerCase() == '.png' ? 'image/png' : 'image/jpeg',
+    await db.transaction((txn) async {
+      await txn.delete('attachments', where: 'transaction_id = ?', whereArgs: [transactionId]);
+      await txn.insert('attachments', {
+        'id': 'att_${DateTime.now().microsecondsSinceEpoch}',
+        'transaction_id': transactionId,
+        'file_uri': dest,
+        'mime_type': ext.toLowerCase() == '.png' ? 'image/png' : 'image/jpeg',
+      });
     });
+    SyncService.instance.markDirty();
   }
 
   Future<String?> getReceiptPath(String transactionId) async {
@@ -132,6 +135,7 @@ extension ExtraQueries on SQLiteDatabaseService {
     final db = await readyDatabase;
     final path = await getReceiptPath(transactionId);
     await db.delete('attachments', where: 'transaction_id = ?', whereArgs: [transactionId]);
+    SyncService.instance.markDirty();
     if (path != null) {
       try {
         await File(path).delete();
@@ -266,7 +270,7 @@ extension ExtraQueries on SQLiteDatabaseService {
         await txn.update('recurring_transactions', {'next_on': dbDate(next)}, where: 'id = ?', whereArgs: [id]);
       });
     }
-    if (created > 0) SyncService.instance.markDirty();
+    if (rows.isNotEmpty) SyncService.instance.markDirty();
     return created;
   }
 

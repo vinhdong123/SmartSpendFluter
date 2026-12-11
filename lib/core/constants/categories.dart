@@ -83,12 +83,14 @@ abstract final class Categories {
 
   /// Nạp danh mục của tài khoản [uid]. Gọi sau khi đăng nhập.
   static Future<void> load(String uid) async {
-    _key = 'categories_v1_$uid';
+    final key = storageKey(uid);
+    _key = key;
     expense = List.of(_defaultExpense);
     income = List.of(_defaultIncome);
     try {
       final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_key);
+      if (_key != key) return;
+      final raw = prefs.getString(key);
       if (raw == null || raw.isEmpty) return;
       final map = jsonDecode(raw) as Map<String, dynamic>;
       List<CategoryInfo> parse(Object? list) => [
@@ -107,6 +109,8 @@ abstract final class Categories {
       // Dữ liệu hỏng -> dùng mặc định.
     }
   }
+
+  static String storageKey(String uid) => 'categories_v1_$uid';
 
   static Future<void> _save() async {
     final prefs = await SharedPreferences.getInstance();

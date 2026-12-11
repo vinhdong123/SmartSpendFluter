@@ -9,10 +9,13 @@ import 'package:integration_test/integration_test.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smart_spend/controllers/group_debt_controller.dart';
+import 'package:smart_spend/controllers/settings_controller.dart';
 import 'package:smart_spend/controllers/transaction_controller.dart';
+import 'package:smart_spend/core/constants/categories.dart';
 import 'package:smart_spend/core/utils/app_settings.dart';
 import 'package:smart_spend/firebase_options.dart';
 import 'package:smart_spend/models/user_model.dart';
+import 'package:smart_spend/services/extra_queries.dart';
 import 'package:smart_spend/services/sqlite_database_service.dart';
 import 'package:smart_spend/services/sync_service.dart';
 import 'package:sqflite/sqflite.dart';
@@ -20,6 +23,7 @@ import 'package:sqflite/sqflite.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   const live = bool.fromEnvironment('SMARTSPEND_LIVE_QA');
+  const emulated = bool.fromEnvironment('SMARTSPEND_QA_EMULATORS');
   const server = GetOptions(source: Source.server);
   const deadline = Duration(seconds: 25);
   final sqlite = SQLiteDatabaseService.instance;
@@ -35,6 +39,15 @@ void main() {
       options: DefaultFirebaseOptions.currentPlatform,
     );
     final auth = firebase.FirebaseAuth.instance;
+    if (emulated) {
+      // Forward both Firebase ports with adb reverse before running this test.
+      await auth.useAuthEmulator('127.0.0.1', 9099, automaticHostMapping: false);
+      FirebaseFirestore.instance.useFirestoreEmulator(
+        '127.0.0.1',
+        8080,
+        automaticHostMapping: false,
+      );
+    }
     expect(
       auth.currentUser,
       isNull,
@@ -100,7 +113,10 @@ void main() {
       final fs = FirebaseFirestore.instance;
       final userRef = fs.collection('users').doc(account.uid);
       final batch = fs.batch();
-      for (final name in ['transactions', 'wallets']) {
+      for (final name in [
+        'transactions', 'wallets', 'category_settings', 'recurring_transactions',
+        'bill_reminders', 'receipt_files', 'receipt_chunks',
+      ]) {
         final rows = await userRef
             .collection(name)
             .get(server)
@@ -155,6 +171,65 @@ void main() {
       expect(await sync.hasPendingChanges(), isFalse);
     } finally {
       await fs.enableNetwork();
+      await cleanup(account);
+    }
+  }, skip: !live);
+
+  testWidgets('Firestore lưu và khôi phục danh mục, lịch, hóa đơn và ảnh', (_) async {
+    UserModel? account;
+    String? originalReceipt;
+    String? restoredReceipt;
+    try {
+      account = await selectAccount('smartspend-qa-full-$suffix@example.com', create: true);
+      await Categories.load(account.uid);
+      expect(await sync.syncNow(), isNull);
+      await CategoryController().add('Danh mục thử', false, 'car');
+      final future = DateTime.now().add(const Duration(days: 40));
+      await RecurringController().save(
+        isExpense: true, category: 'Danh mục thử', wallet: 'Tiền mặt',
+        amount: 15000, frequency: 'monthly', startOn: future,
+      );
+      await BillController().save(title: 'Hóa đơn thử', amount: 25000, dueOn: future, repeatMonthly: true);
+      final bytes = List<int>.generate(600 * 1024, (i) => i % 251);
+      final image = await File('${temp!.path}/qa.png').writeAsBytes(bytes);
+      final id = await TransactionController().addTransaction(
+        title: 'Ảnh thử', amount: 19000, isExpense: true, category: 'Danh mục thử',
+        wallet: 'Tiền mặt', date: DateTime.now(), receiptPath: image.path,
+      );
+      originalReceipt = await sqlite.getReceiptPath(id);
+      expect(await sync.syncNow(), isNull);
+      final cloud = FirebaseFirestore.instance.collection('users').doc(account.uid);
+      expect((await cloud.collection('receipt_chunks').get(server)).size, 2);
+      expect((await cloud.collection('category_settings').doc('lists').get(server)).exists, isTrue);
+
+      final db = await sqlite.readyDatabase;
+      await db.delete('attachments');
+      await db.delete('bill_reminders');
+      await db.delete('recurring_transactions');
+      await db.delete('transactions');
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(Categories.storageKey(account.uid));
+      await Categories.load(account.uid);
+      expect(await sync.restoreFromCloud(), isNull);
+      expect(Categories.labelExists('Danh mục thử'), isTrue);
+      expect((await sqlite.getRecurring()).single.category, 'Danh mục thử');
+      expect((await sqlite.getBills()).single.title, 'Hóa đơn thử');
+      restoredReceipt = await sqlite.getReceiptPath(id);
+      expect(restoredReceipt, isNot(originalReceipt));
+      expect(await File(restoredReceipt!).readAsBytes(), bytes);
+
+      await sqlite.removeReceipt(id);
+      await BillController().delete((await sqlite.getBills()).single.id);
+      await RecurringController().delete((await sqlite.getRecurring()).single.id);
+      await CategoryController().delete(Categories.expense.singleWhere((c) => c.label == 'Danh mục thử'));
+      expect(await sync.syncNow(), isNull);
+      for (final name in ['receipt_files', 'receipt_chunks', 'bill_reminders', 'recurring_transactions']) {
+        expect((await cloud.collection(name).get(server)).docs, isEmpty);
+      }
+    } finally {
+      for (final receipt in [originalReceipt, restoredReceipt]) {
+        if (receipt != null && await File(receipt).exists()) await File(receipt).delete();
+      }
       await cleanup(account);
     }
   }, skip: !live);

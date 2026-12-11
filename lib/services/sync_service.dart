@@ -1,18 +1,24 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:firebase_auth/firebase_auth.dart' as fb;
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as path;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../core/utils/app_settings.dart';
+import '../core/constants/categories.dart';
 import '../core/utils/formatters.dart';
 import '../models/user_model.dart';
 import 'sqlite_database_service.dart';
+
+part 'sync_receipts.dart';
 
 class SyncException implements Exception {
   final String message;
@@ -46,9 +52,16 @@ class SyncService {
     'savings_goals',
     'goal_contributions',
     'transactions',
+    'receipt_files',
     'debts',
     'debt_payments',
+    'recurring_transactions',
+    'bill_reminders',
+    'category_settings',
   ];
+  static const _extendedTables = {
+    'receipt_files', 'recurring_transactions', 'bill_reminders', 'category_settings',
+  };
 
   static const Duration _timeout = Duration(seconds: 15);
 
@@ -57,12 +70,27 @@ class SyncService {
   final ValueNotifier<String> status = ValueNotifier<String>('Chưa bật đồng bộ');
 
   bool _active = false;
-  bool _busy = false;
   String _uid = '';
   String _name = '';
   String _email = '';
   Timer? _timer;
+  StreamSubscription<List<ConnectivityResult>>? _connectivity;
   Map<String, Map<String, String>> _synced = {};
+  int _changeVersion = 0;
+  Future<void> _dirtyWrite = Future<void>.value();
+  Future<void> _syncQueue = Future<void>.value();
+
+  Future<T> _serialize<T>(Future<T> Function() operation) {
+    final result = _syncQueue.then((_) => operation());
+    _syncQueue = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  void _checkSession(String uid) {
+    if (!_active || _uid != uid || _sqlite.uid != uid) {
+      throw const SyncException('Phiên đồng bộ đã thay đổi.');
+    }
+  }
 
   bool get isActive => _active;
   FirebaseFirestore get _fs => FirebaseFirestore.instance;
@@ -102,6 +130,8 @@ class SyncService {
   void stop() {
     _timer?.cancel();
     _timer = null;
+    _connectivity?.cancel();
+    _connectivity = null;
     _active = false;
     _synced = {};
     status.value = 'Chưa bật đồng bộ';
@@ -118,6 +148,17 @@ class SyncService {
     _name = user.fullName;
     _email = user.email.trim().toLowerCase();
     status.value = 'Đang đồng bộ...';
+    _connectivity = Connectivity().onConnectivityChanged.listen((connections) async {
+      if (!_active || _uid != user.uid || !AppSettings.autoSync ||
+          connections.every((result) => result == ConnectivityResult.none)) {
+        return;
+      }
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('sync_dirty_${user.uid}') == true ||
+          prefs.getBool('sync_extended_v1_${user.uid}') != true) {
+        _scheduleSync(user.uid);
+      }
+    }, onError: (Object _) {});
 
     // Hồ sơ công khai để người khác tìm theo email khi thêm vào nhóm.
     _fs
@@ -130,24 +171,15 @@ class SyncService {
         }, SetOptions(merge: true))
         .catchError(_onWriteError);
 
-    final changed = await _syncAll();
+    final changed = await _serialize(() => _syncAll(user.uid));
     if (changed) revision.value++;
   }
 
   /// Nút "Đồng bộ ngay". Trả về thông báo lỗi hoặc null nếu thành công.
   Future<String?> syncNow() async {
     if (!_active) return 'Cần đăng nhập bằng tài khoản Firebase để đồng bộ.';
-    final dirtyKey = 'sync_dirty_$_uid';
-    try {
-      await _push();
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(dirtyKey, false);
-    } catch (e) {
-      final error = 'Lỗi đồng bộ: ${_describe(e)}';
-      status.value = error;
-      return error;
-    }
-    final changed = await _syncAll();
+    final uid = _uid;
+    final changed = await _serialize(() => _syncAll(uid, backup: true));
     if (changed) revision.value++;
     return status.value.startsWith('Lỗi') ? status.value : null;
   }
@@ -166,6 +198,7 @@ class SyncService {
   /// Còn thay đổi chưa được đẩy lên đám mây?
   Future<bool> hasPendingChanges() async {
     if (!_active) return false;
+    await _dirtyWrite;
     final prefs = await SharedPreferences.getInstance();
     return prefs.getBool('sync_dirty_$_uid') ?? false;
   }
@@ -173,84 +206,128 @@ class SyncService {
   /// Khôi phục dữ liệu từ đám mây (ghi đè dữ liệu cá nhân trên máy bằng bản đã sao lưu).
   Future<String?> restoreFromCloud() async {
     if (!_active) return 'Cần đăng nhập bằng tài khoản Firebase để khôi phục.';
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('sync_dirty_$_uid', false);
-    final changed = await _syncAll();
+    final uid = _uid;
+    final changed = await _serialize(() => _syncAll(uid, restore: true));
     if (changed) revision.value++;
     return status.value.startsWith('Lỗi') ? status.value : null;
   }
 
   void markDirty() {
     if (!_active) return;
-    SharedPreferences.getInstance().then((p) => p.setBool('sync_dirty_$_uid', true));
-    _timer?.cancel();
+    final uid = _uid;
+    _changeVersion++;
+    _dirtyWrite = SharedPreferences.getInstance().then((p) async {
+      await p.setBool('sync_dirty_$uid', true);
+    });
     if (!AppSettings.autoSync) {
       status.value = 'Có thay đổi chưa sao lưu (đồng bộ tự động đang tắt)';
       return;
     }
+    _scheduleSync(uid);
+  }
+
+  void _scheduleSync(String uid) {
+    if (!_active || _uid != uid) return;
+    _timer?.cancel();
     _timer = Timer(const Duration(milliseconds: 600), () async {
+      if (!_active || _uid != uid || !AppSettings.autoSync) return;
       if (!await _networkAllowed()) {
         status.value = 'Đang chờ Wi-Fi để đồng bộ';
         return;
       }
-      try {
-        await _push();
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool('sync_dirty_$_uid', false);
-        status.value = 'Đã đồng bộ lúc ${_now()}';
-      } catch (e) {
-        status.value = 'Lỗi đồng bộ: ${_describe(e)}';
-      }
+      final changed = await _serialize(() => _syncAll(uid, includeGroups: false));
+      if (changed) revision.value++;
     });
   }
 
   // ================= PERSONAL DATA ================= //
 
-  Future<bool> _syncAll() async {
-    if (_busy) return false;
-    _busy = true;
+  Future<bool> _syncAll(
+    String uid, {
+    bool backup = false,
+    bool restore = false,
+    bool includeGroups = true,
+  }) async {
     var changed = false;
     try {
+      _checkSession(uid);
+      await _dirtyWrite;
       final prefs = await SharedPreferences.getInstance();
-      final dirtyKey = 'sync_dirty_$_uid';
+      final dirtyKey = 'sync_dirty_$uid';
+      final knownKey = 'sync_known_rows_$uid';
+      final upgradeKey = 'sync_extended_v1_$uid';
       final dirty = prefs.getBool(dirtyKey) ?? false;
-
-      final remote = await _fetchRemote();
-      final remoteEmpty = remote.values.every((m) => m.isEmpty);
-      // Local đi trước (có thay đổi chưa đẩy, hoặc lần đồng bộ đầu tiên) -> hợp nhất, local thắng.
-      final merge = dirty || remoteEmpty;
-      if (merge) await _push();
-
+      final upgrade = prefs.getBool(upgradeKey) != true;
+      final version = _changeVersion;
+      if (_synced.isEmpty) {
+        final known = jsonDecode(prefs.getString(knownKey) ?? '{}') as Map;
+        _synced = {
+          for (final entry in known.entries)
+            entry.key as String: {for (final id in entry.value as List) id as String: ''},
+        };
+      }
       final db = await _sqlite.readyDatabase;
-      final before = jsonEncode(_snapshot(await _localRows(db)));
-      await _apply(remote, replace: !merge);
-      final localAfter = await _localRows(db);
-      changed = before != jsonEncode(_snapshot(localAfter));
-      _synced = _snapshot(localAfter);
-      await prefs.setBool(dirtyKey, false);
-
-      final g = await pullGroups();
+      final pushOnly = !includeGroups && dirty && !upgrade;
+      var remote = pushOnly
+          ? <String, Map<String, Map<String, dynamic>>>{}
+          : await _fetchRemote(uid);
+      _checkSession(uid);
+      if (restore && remote.values.every((rows) => rows.isEmpty)) {
+        throw const SyncException('Chưa có bản sao lưu trên Firestore.');
+      }
+      final applyRemote = restore || (!dirty && !backup);
+      if (applyRemote && version == _changeVersion &&
+          remote.values.any((rows) => rows.isNotEmpty)) {
+        final before = _snapshot(await _localRows(db, uid));
+        await _apply(remote, uid, preserveLocalExtensions: upgrade && !restore, version: version);
+        final after = _snapshot(await _localRows(db, uid));
+        changed = jsonEncode(before) != jsonEncode(after);
+      }
+      if (!restore && (dirty || backup || upgrade || remote.values.every((rows) => rows.isEmpty))) {
+        if (upgrade && !dirty && !backup) _synced = _snapshot(remote);
+        await _push(uid);
+        if (!pushOnly && version == _changeVersion && (dirty || backup)) {
+          final before = _snapshot(await _localRows(db, uid));
+          remote = await _fetchRemote(uid);
+          await _apply(remote, uid, preserveLocalExtensions: false, version: version);
+          final after = _snapshot(await _localRows(db, uid));
+          changed = jsonEncode(before) != jsonEncode(after);
+        }
+      } else if (version == _changeVersion) {
+        _synced = _snapshot(remote);
+      }
+      _checkSession(uid);
+      await prefs.setString(knownKey, jsonEncode({
+        for (final entry in _synced.entries) entry.key: entry.value.keys.toList(),
+      }));
+      if (version == _changeVersion) {
+        await prefs.setBool(dirtyKey, false);
+        await prefs.setBool(upgradeKey, true);
+      }
+      final g = includeGroups ? await pullGroups() : (error: null, changed: false);
       changed = changed || g.changed;
       status.value = g.error == null ? 'Đã đồng bộ lúc ${_now()}' : 'Lỗi đồng bộ nhóm: ${g.error}';
     } catch (e) {
-      status.value = 'Lỗi đồng bộ: ${_describe(e)}';
-    } finally {
-      _busy = false;
+      if (_active && _uid == uid) status.value = 'Lỗi đồng bộ: ${_describe(e)}';
     }
     return changed;
   }
 
-  Future<Map<String, Map<String, Map<String, dynamic>>>> _fetchRemote() async {
+  Future<Map<String, Map<String, Map<String, dynamic>>>> _fetchRemote(String uid) async {
     final result = <String, Map<String, Map<String, dynamic>>>{};
     for (final t in _tables) {
-      final snap = await _fs.collection('users').doc(_uid).collection(t)
+      _checkSession(uid);
+      final snap = await _fs.collection('users').doc(uid).collection(t)
           .get(const GetOptions(source: Source.server)).timeout(_timeout);
-      result[t] = {for (final d in snap.docs) d.id: Map<String, dynamic>.from(d.data())};
+      result[t] = {
+        for (final d in snap.docs)
+          if (d.data()['deleted'] != true) d.id: Map<String, dynamic>.from(d.data()),
+      };
     }
     return result;
   }
 
-  Future<Map<String, Map<String, Map<String, Object?>>>> _localRows(DatabaseExecutor db) async {
+  Future<Map<String, Map<String, Map<String, Object?>>>> _localRows(DatabaseExecutor db, String uid) async {
     final queries = <String, String>{
       'wallets': 'SELECT * FROM wallets WHERE user_id = ?',
       'budgets': 'SELECT * FROM budgets WHERE user_id = ?',
@@ -260,19 +337,32 @@ class SyncService {
       'goal_contributions':
           'SELECT c.* FROM goal_contributions c JOIN savings_goals g ON g.id = c.goal_id WHERE g.user_id = ?',
       'transactions': 'SELECT * FROM transactions WHERE user_id = ?',
+      'receipt_files': '''
+          SELECT a.id, a.transaction_id, a.mime_type, a.created_at FROM attachments a
+          JOIN transactions t ON t.id = a.transaction_id WHERE t.user_id = ?
+        ''',
+      'recurring_transactions': 'SELECT * FROM recurring_transactions WHERE user_id = ?',
+      'bill_reminders': 'SELECT * FROM bill_reminders WHERE user_id = ?',
       'debts': 'SELECT * FROM debts WHERE user_id = ?',
       'debt_payments':
           'SELECT p.* FROM debt_payments p JOIN debts d ON d.id = p.debt_id WHERE d.user_id = ?',
     };
     final result = <String, Map<String, Map<String, Object?>>>{};
     for (final t in _tables) {
-      final rows = await db.rawQuery(queries[t]!, [_uid]);
+      if (t == 'category_settings') {
+        final prefs = await SharedPreferences.getInstance();
+        final data = prefs.getString(Categories.storageKey(uid));
+        result[t] = {if (data != null) 'lists': {'data': data}};
+        continue;
+      }
+      final rows = await db.rawQuery(queries[t]!, [uid]);
       result[t] = {for (final r in rows) (r['id'] as String): Map<String, Object?>.from(r)};
     }
     return result;
   }
 
-  String _json(Map<String, Object?> row) => jsonEncode(SplayTreeMap<String, Object?>.from(row));
+  String _json(Map<String, Object?> row) =>
+      jsonEncode(SplayTreeMap<String, Object?>.from(row)..remove('chunk_count'));
 
   Map<String, Map<String, String>> _snapshot(Map<String, Map<String, Map<String, Object?>>> rows) {
     return {
@@ -284,18 +374,17 @@ class SyncService {
   }
 
   /// Chỉ cập nhật mốc đồng bộ sau khi Firestore xác nhận các ghi thay đổi.
-  Future<void> _push() async {
-    final uid = _uid;
+  Future<void> _push(String uid) async {
     final db = await _sqlite.readyDatabase;
-    final rows = await _localRows(db);
-    if (!_active || _uid != uid) throw const SyncException('Phiên đồng bộ đã thay đổi.');
+    final rows = await _localRows(db, uid);
+    _checkSession(uid);
     final next = <String, Map<String, String>>{};
 
     var batch = _fs.batch();
     var count = 0;
     Future<void> flush() async {
       await batch.commit().timeout(_timeout);
-      if (!_active || _uid != uid) throw const SyncException('Phiên đồng bộ đã thay đổi.');
+      _checkSession(uid);
       batch = _fs.batch();
       count = 0;
     }
@@ -308,14 +397,23 @@ class SyncService {
         final j = _json(e.value);
         cur[e.key] = j;
         if (prev[e.key] != j) {
-          batch.set(col.doc(e.key), e.value);
-          if (++count >= 400) await flush();
+          if (t == 'receipt_files') {
+            if (count > 0) await flush();
+            await _uploadReceipt(db, uid, e.key, e.value);
+          } else {
+            batch.set(col.doc(e.key), e.value);
+            if (++count >= 400) await flush();
+          }
         }
       }
       for (final id in prev.keys) {
         if (!cur.containsKey(id)) {
-          batch.delete(col.doc(id));
-          if (++count >= 400) await flush();
+          if (t == 'receipt_files') {
+            await _deleteCloudReceipt(uid, id);
+          } else {
+            batch.delete(col.doc(id));
+            if (++count >= 400) await flush();
+          }
         }
       }
       next[t] = cur;
@@ -325,38 +423,69 @@ class SyncService {
   }
 
   Future<void> _apply(
-    Map<String, Map<String, Map<String, dynamic>>> remote, {
-    required bool replace,
+    Map<String, Map<String, Map<String, dynamic>>> remote,
+    String uid, {
+    required bool preserveLocalExtensions,
+    required int version,
   }) async {
     final db = await _sqlite.readyDatabase;
+    final receiptPaths = <String, String>{};
+    for (final entry in remote['receipt_files']!.entries) {
+      receiptPaths[entry.key] = await _restoreReceipt(db, uid, entry.key, entry.value);
+    }
+    _checkSession(uid);
+    if (version != _changeVersion) return;
     await db.transaction((txn) async {
-      final local = await _localRows(txn);
+      _checkSession(uid);
+      if (version != _changeVersion) return;
+      final local = await _localRows(txn, uid);
 
       for (final t in _tables) {
+        if (t == 'category_settings') continue;
+        final table = t == 'receipt_files' ? 'attachments' : t;
         for (final entry in remote[t]!.entries) {
-          final row = Map<String, Object?>.from(entry.value);
           final existing = local[t]![entry.key];
+          final row = Map<String, Object?>.from(entry.value);
+          if (t == 'receipt_files') {
+            row.remove('chunk_count');
+            row['file_uri'] = receiptPaths[entry.key]!;
+          }
           if (existing != null) {
-            if (!replace || _json(existing) == _json(row)) continue;
+            if (_json(existing) == _json(row)) continue;
             final updated = Map<String, Object?>.from(row)..remove('id');
-            await txn.update(t, updated, where: 'id = ?', whereArgs: [entry.key]);
+            await txn.update(table, updated, where: 'id = ?', whereArgs: [entry.key]);
           } else {
-            await txn.insert(t, row, conflictAlgorithm: ConflictAlgorithm.ignore);
+            await txn.insert(table, row, conflictAlgorithm: ConflictAlgorithm.ignore);
           }
         }
       }
 
-      if (replace) {
-        for (final t in _tables.reversed) {
-          if (t == 'wallets') continue;
-          for (final id in local[t]!.keys) {
-            if (!remote[t]!.containsKey(id)) {
-              await txn.delete(t, where: 'id = ?', whereArgs: [id]);
-            }
+      for (final t in _tables.reversed) {
+        if (t == 'wallets' || t == 'category_settings') continue;
+        if (preserveLocalExtensions && _extendedTables.contains(t)) continue;
+        final table = t == 'receipt_files' ? 'attachments' : t;
+        for (final id in local[t]!.keys) {
+          if (!remote[t]!.containsKey(id)) {
+            await txn.delete(table, where: 'id = ?', whereArgs: [id]);
           }
         }
       }
     });
+    _checkSession(uid);
+    if (version != _changeVersion) return;
+    final categories = remote['category_settings']!['lists']?['data'] as String?;
+    if (categories != null || !preserveLocalExtensions) {
+      final prefs = await SharedPreferences.getInstance();
+      final key = Categories.storageKey(uid);
+      if (categories == prefs.getString(key)) return;
+      if (categories == null) {
+        await prefs.remove(key);
+      } else {
+        await prefs.setString(key, categories);
+      }
+      _checkSession(uid);
+      await Categories.load(uid);
+    }
   }
 
   // ================= SHARED GROUPS ================= //
