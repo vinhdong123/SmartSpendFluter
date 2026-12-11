@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Android 9 trở xuống cần quyền này để lưu báo cáo vào Downloads; Android 10+ dùng MediaStore nên không cần. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
     <application
         android:label="Smart Spend"
         android:name="${applicationName}"
